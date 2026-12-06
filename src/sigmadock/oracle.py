@@ -322,3 +322,24 @@ HPARAMS = HParams(
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 MAX_TORSIONAL_BONDS: int = 20
 MAX_WEIGHT: float = 750
+# Cap on protein->ligand neighbours per source atom in the dynamic interaction
+# graph; 32 matches torch_geometric.nn.radius_graph's default.
+#
+# This bounds, but does NOT prevent, the OOM that kills batch 10 on a 48GB card.
+#
+# denoiser.py:756 rebuilds the interaction graph from the NOISED positions on
+# every forward pass, and sigma is drawn per batch. At high sigma the ligand
+# fragments scatter through the pocket, so many protein atoms acquire ligand
+# neighbours at once. Live instrumentation of the einsum at so3.py:262 caught
+# the spike: edges per batch-of-10 run ~12,800 typical / 34,954 busy, then jump
+# to 116,712 ([116712,14,256] fp32 = 1.558 GiB), which OOMs with the process
+# already holding 46.2 of 47.4 GiB. That is ~11,700 edges/complex against ~1,280
+# typical -- consistent with this cap saturating at 32 x ~300 protein atoms.
+#
+# So 32 is ~7x too loose to keep batch 10 under a 48GB card. Lowering it would
+# help, but it changes the graph the model sees and the released checkpoint was
+# trained with NO cap, so prefer reducing per-device batch size and keeping the
+# effective batch via accumulation (conf/training/local_1gpu_safe.yaml). The
+# released run used 4 GPUs at the same 10/device; 46GB fits an 80GB A100, which
+# is why upstream never hit this. Set to -1 to disable.
+MAX_NUM_NEIGHBORS: int = 32

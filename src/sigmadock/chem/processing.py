@@ -14,7 +14,7 @@ from sigmadock.chem.utils import (
     get_fourier_embeddings,
     get_random_rotation_matrix,
 )
-from sigmadock.oracle import HPARAMS
+from sigmadock.oracle import HPARAMS, MAX_NUM_NEIGHBORS
 
 
 def get_atom_features(atom: Chem.Atom) -> np.ndarray:
@@ -267,10 +267,21 @@ def get_protein_ligand_edges(
     cutoff: float,
     lig_just_atoms: bool = True,
     edge_dim: int = 4,
+    max_num_neighbors: int = MAX_NUM_NEIGHBORS,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Efficiently find all protein-to-ligand atom pairs within cutoff and build bidirectional edges.
-    Falls back to torch.cdist if SciPy is unavailable.
+    Find protein-to-ligand atom pairs within cutoff and build bidirectional edges.
+
+    Keeps at most `max_num_neighbors` nearest ligand atoms per protein atom, as a
+    defensive bound on the graph rebuilt from noised coordinates each denoising
+    step. It bounds the worst case but is NOT a fix for the training OOM: at the
+    default of 32 the bound is roughly 7x looser than a 48GB card needs (see
+    MAX_NUM_NEIGHBORS in oracle.py for the measured edge counts). Pass a
+    non-positive value to disable it and recover the original behaviour exactly.
+
+    The vectorised construction below replaces a Python double loop that called
+    .item() once per edge, which was a real CPU cost on every denoising step.
+
     Returns (edge_index, edge_attr, edge_entity).
     """
     lig_idx = get_lig_idxs(node_entity, just_core=lig_just_atoms)
@@ -285,23 +296,35 @@ def get_protein_ligand_edges(
     prot_pos = pos[prot_idx]
     lig_pos = pos[lig_idx]
 
-    tree = cKDTree(lig_pos.cpu().numpy())
-    pairs = tree.query_ball_point(prot_pos.cpu().numpy(), cutoff)
-    src_list, dst_list = [], []
-    for i, js in enumerate(pairs):
-        for j in js:
-            src_list.append(prot_idx[i].item())
-            dst_list.append(lig_idx[j].item())
-    # # Fallback: full distance matrix
-    # dists = torch.cdist(prot_pos, lig_pos)
-    # pi, li = torch.where(dists < cutoff)
-    # src_list = prot_idx[pi].tolist()
-    # dst_list = lig_idx[li].tolist()
+    lig_np = lig_pos.detach().cpu().numpy()
+    prot_np = prot_pos.detach().cpu().numpy()
+    tree = cKDTree(lig_np)
+    n_lig = lig_np.shape[0]
+    n_prot = prot_np.shape[0]
 
+    if max_num_neighbors is not None and max_num_neighbors > 0:
+        # k-nearest within the cutoff. Out-of-range slots come back as index
+        # n_lig with distance inf, which the validity mask below drops.
+        k = int(min(max_num_neighbors, n_lig))
+        _, nbr = tree.query(prot_np, k=k, distance_upper_bound=cutoff)
+        nbr = np.asarray(nbr).reshape(n_prot, k)
+        rows, cols = np.nonzero(nbr < n_lig)
+        src_np = prot_idx.detach().cpu().numpy()[rows]
+        dst_np = lig_idx.detach().cpu().numpy()[nbr[rows, cols]]
+    else:
+        # Uncapped original behaviour, vectorised.
+        pairs = tree.query_ball_point(prot_np, cutoff)
+        counts = np.fromiter((len(js) for js in pairs), dtype=np.int64, count=n_prot)
+        flat = np.fromiter((j for js in pairs for j in js), dtype=np.int64, count=int(counts.sum()))
+        src_np = prot_idx.detach().cpu().numpy().repeat(counts)
+        dst_np = lig_idx.detach().cpu().numpy()[flat]
+
+    src_t = torch.as_tensor(src_np, dtype=torch.long, device=pos.device)
+    dst_t = torch.as_tensor(dst_np, dtype=torch.long, device=pos.device)
     # build bidirectional
-    src = torch.tensor(src_list + dst_list, dtype=torch.long, device=pos.device)
-    dst = torch.tensor(dst_list + src_list, dtype=torch.long, device=pos.device)
-    edge_index = torch.stack([src, dst], dim=0)
+    edge_index = torch.stack(
+        [torch.cat([src_t, dst_t]), torch.cat([dst_t, src_t])], dim=0
+    )
 
     E = edge_index.size(1)
     edge_attr = torch.zeros((E, edge_dim), dtype=pos.dtype, device=pos.device)
