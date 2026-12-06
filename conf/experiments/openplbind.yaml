@@ -1,0 +1,45 @@
+# OpenPLBind v2 (structures release, 2026-07).
+#
+# Literature-curated: each complex ties a PDB structure to a published affinity
+# measurement (IC50/Kd/Ki, with DOI + evidence page in <ID>_metadata.json).
+# Entirely disjoint from PDBBind v2020 by PDB id -- 0 overlap with the 19158
+# train entries, the 285 core val entries, PoseBusters-308, and Astex-85.
+#
+# Points at openplbind/train-set/, a symlinked view of openplbind/structures/
+# filtered to complexes that are usable AND safe for training. Rebuild it with
+# `python scripts/build_openplbind.py`; per-entry dispositions are
+# recorded in openplbind/train-set.manifest.tsv.
+#
+#   4039  complexes in the raw release
+#   -923  ship no *_ligand.sdf (ligand .cif/.pdb are coordinates-only, no bond
+#         block, so no safe SDF conversion). 714 had no upstream chemistry path;
+#         209 failed RDKit outright (hypervalent N, boron, kekulization). The
+#         upstream pipeline already attempts CCD bond-graph recovery, so these
+#         are genuine chemistry edge cases rather than a missing conversion step.
+#    -91  ship no *_pocket.pdb. Recoverable if wanted: regenerate a 10 A
+#         heavy-atom pocket from *_protein.pdb.
+#     -3  (7JG0, 7P5T, 8D19) also appear in PoseBusters-308 -> benchmark hygiene
+#    -54  ligand < 8 heavy atoms. These are crystallization-buffer artifacts
+#         rather than ligands: b-mercaptoethanol (4 HA), arsenate (5 HA),
+#         3-hydroxypropanoic acid (6 HA).
+#   =2968 usable complexes; all nonpolymer, no covalent linkages, 10 A pocket
+#         cutoff (same convention as PDBBind), waters/non-focal het removed.
+#         Ligand heavy atoms: min 8, median 28, p90 42, max 153.
+#
+# CAVEAT -- 55 of the 2968 exceed 60 heavy atoms: PROTACs and bivalent degraders
+# with long PEG linkers. Chemically valid but a poor fit for a rigid-fragment
+# prior; consider holding them out as a separate hard subset.
+#
+# CAVEAT -- adding this set leaks 13 additional PoseBusters-308 targets (4.2%)
+# at >90% 20-mer sequence coverage, on top of the 98 (31.8%) PDBBind already
+# leaks; union 111 (36.0%). That proxy catches near-identical sequences and will
+# miss remote homologs, so 4.2% is a lower bound. Because the set is fully
+# disjoint by PDB id, it also works as a held-out second validation set rather
+# than as training data.
+#
+# Point `dataset` at openplbind/structures/ instead if you want the raw release.
+_target_: sigmadock.experiments.ExperimentConfig
+name: "openplbind"
+dataset: "openplbind/train-set/"
+pdb_regex: ".*_pocket\\.pdb$"
+sdf_regex: ".*_ligand\\.sdf$"
