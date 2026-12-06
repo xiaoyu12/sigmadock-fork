@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from dataclasses import fields, replace
 from pathlib import Path
 from typing import Any
@@ -30,28 +31,91 @@ from sigmadock.torch_utils.utils import extract_init_kwargs
 from sigmadock.trainer import SigmaLightningModule
 from sigmadock.utils import get_git_commit_hash
 
+# Strings YAML 1.1 leaves untyped but that denote a number, e.g. "1e-4".
+_NUMERIC_RE = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?")
+
 # --- Suppress RDKit logs ---
 lg = RDLogger.logger()
 lg.setLevel(RDLogger.CRITICAL)
 
 
+def _resolve_world_size(cli: Any) -> int:
+    """Processes Lightning will run, resolved BEFORE the first RunConfig is built.
+
+    RunConfig.__post_init__ reads os.environ["WORLD_SIZE"] to turn the GLOBAL
+    batch_size into a per-device one. Lightning sets WORLD_SIZE only inside
+    _SubprocessScriptLauncher.launch(), which runs during Trainer.fit() -- long
+    after this process parsed its config -- and only the children it spawns
+    (local ranks 1..N-1) re-run this script with it set. The main process stays
+    local rank 0 and never sees it, so WITHOUT this helper rank 0 keeps the
+    global batch while every other rank divides it. The ranks then build
+    different per-device batches and therefore dataloaders of different lengths:
+    rank 0 (bigger batch, fewer steps) reaches the end of its epoch first and
+    enters epoch-end collectives while rank 1 is still doing training-step
+    allreduces. NCCL blocks on that mismatch for its full 30min timeout -- the
+    observed "rank0 ALLREDUCE vs rank1 BROADCAST at the same SeqNum" hang.
+
+    Under SLURM, srun launches every rank itself and Lightning's SLURMEnvironment
+    derives the world size without exporting WORLD_SIZE, so this estimate is used
+    there too. It agrees with the truth in both SLURM layouts in use: one task per
+    node with devices = GPUs per node, and one task per GPU, where `devices: auto`
+    still resolves to the per-node GPU count. Pass --num_nodes for multi-node.
+    """
+    devices = getattr(cli, "devices", None)
+    if devices is None and getattr(cli, "config", None) is not None:
+        try:
+            with open(cli.config) as f:
+                devices = (yaml.safe_load(f) or {}).get("devices")
+        except OSError:
+            devices = None
+    if devices is None:
+        devices = RunConfig.devices
+    if isinstance(devices, (list, tuple)):
+        n = len(devices)
+    else:
+        if isinstance(devices, str) and devices.strip().lstrip("+-").isdigit():
+            devices = int(devices.strip())
+        if isinstance(devices, int) and not isinstance(devices, bool) and devices > 0:
+            n = devices
+        else:
+            # "auto" / -1: Lightning takes every visible accelerator.
+            n = torch.cuda.device_count() if torch.cuda.is_available() else 1
+    num_nodes = getattr(cli, "num_nodes", None) or 1
+    return max(1, n * int(num_nodes))
+
+
 def main() -> None:  # noqa: C901
     cli = parse_args()
+    # Must precede every RunConfig construction below -- see _resolve_world_size.
+    # Children spawned by Lightning already carry WORLD_SIZE; do not overwrite it.
+    if "WORLD_SIZE" not in os.environ:
+        os.environ["WORLD_SIZE"] = str(_resolve_world_size(cli))
     cfg = RunConfig()
 
     # Load YAML config if provided (CLI overrides config file)
     if getattr(cli, "config", None) is not None:
         with open(cli.config) as f:
             raw = yaml.safe_load(f) or {}
-        valid = {f.name for f in fields(RunConfig)}
+        field_types = {f.name: f.type for f in fields(RunConfig)}
         yaml_overrides = {}
         for k, v in raw.items():
-            if k not in valid or v is None:
+            if k not in field_types or v is None:
                 continue
             if k in ("data_dir", "exp_dir") and isinstance(v, str):
                 v = Path(v)
             elif k == "betas" and isinstance(v, list):
                 v = tuple(v)
+            elif isinstance(v, str) and _NUMERIC_RE.fullmatch(v.strip()):
+                # YAML 1.1 only reads sci notation as a float when it carries a
+                # decimal point and a signed exponent, so a plain `1e-4` arrives
+                # here as the str "1e-4" and would otherwise blow up deep in the
+                # optimizer. Coerce only strings that are unambiguously numeric,
+                # so genuinely-string values (e.g. devices: auto) pass through.
+                declared = str(field_types[k])
+                if "float" in declared:
+                    v = float(v)
+                elif "int" in declared:
+                    v = int(float(v))
             yaml_overrides[k] = v
         cfg = replace(cfg, **yaml_overrides)
 
@@ -323,6 +387,26 @@ def main() -> None:  # noqa: C901
         callbacks.ModelSummary(max_depth=4),
     ]
 
+    # Crash-recovery checkpoint, independent of the validation cadence.
+    # The ModelCheckpoint above only writes when validation runs (val_cycles
+    # epochs apart, ~45min here). A crash before the next validation therefore
+    # leaves nothing to resume from, so an auto-restarting launcher would redo
+    # step 0 forever. This one saves on a step interval instead. monitor=None +
+    # save_top_k=1 keeps exactly one rolling file, so it costs one checkpoint of
+    # disk and nothing in training behaviour. Set ckpt_every_n_steps=0 to disable.
+    if getattr(args, "ckpt_every_n_steps", 0):
+        all_callbacks.append(
+            callbacks.ModelCheckpoint(
+                dirpath=ckpt_dir,
+                filename="periodic",
+                monitor=None,
+                save_top_k=1,
+                every_n_train_steps=args.ckpt_every_n_steps,
+                save_weights_only=False,
+            )
+        )
+        print(f"[INFO] Periodic crash-recovery checkpoint every {args.ckpt_every_n_steps} steps.")
+
     # EMA Callback
     if args.use_ema:
         ema_callback = EMAWithRampup(
@@ -360,7 +444,17 @@ def main() -> None:  # noqa: C901
     # Safely check and call trainer.fit()
     try:
         if args.resume_from_checkpoint and "ckpt_path" in locals():
-            trainer.fit(lightning_model, datamodule=datamodule, ckpt_path=ckpt_path)
+            # weights_only=False is REQUIRED to resume. PyTorch 2.6 flipped
+            # torch.load's weights_only default to True, and these checkpoints
+            # store pathlib.PosixPath (data_dir/exp_dir) in hyper_parameters, so
+            # the restricted unpickler rejects them:
+            #   UnpicklingError: Unsupported global: GLOBAL pathlib.PosixPath
+            # Without this, EVERY resume fails and an auto-restarting launcher
+            # crash-loops instead of making progress. Safe here: we are loading a
+            # checkpoint this training run wrote itself.
+            trainer.fit(
+                lightning_model, datamodule=datamodule, ckpt_path=ckpt_path, weights_only=False
+            )
         else:
             trainer.fit(lightning_model, datamodule=datamodule)
     finally:

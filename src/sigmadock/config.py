@@ -152,6 +152,9 @@ class TrainingConfig:
     # NOTE this should not really exist if we are using a BIG dataset.
     dataset_augmentation_factor: int = 1  # Number of times to augment the dataset
     val_cycles: int = 4  # Number of validation cycles
+    # Steps between crash-recovery checkpoints, written independently of the
+    # validation cadence so a restart does not rewind to step 0. 0 disables.
+    ckpt_every_n_steps: int = 0
 
     # Callbacks
     monitor_metric: str = "loss_val/total"
@@ -238,6 +241,9 @@ class RunConfig(TrainingConfig, StructuralConfig):
     offline_run: bool = False
     log_model: bool = True
     world_size: int = 1  # This is set automatically, do not change
+    # Internal: the per-device batch size __post_init__ last emitted, used to
+    # keep the world_size scaling below idempotent. Do not set by hand.
+    _scaled_batch_size: int = -1
 
     def __post_init__(self) -> None:
         TrainingConfig.__post_init__(self)
@@ -246,11 +252,19 @@ class RunConfig(TrainingConfig, StructuralConfig):
         # NOTE this alternative is more correct for non-slurm: world_size = get_world_size()
         world_size = reliable_world_size()
         self.world_size = world_size
-        if world_size > 1:
-            print(f"Scaling batch size by {1 / world_size} for distributed training.")
-            self.batch_size = self.batch_size // world_size
-        else:
-            print("Using batch size as is for single GPU training.")
+        # `batch_size` is supplied as a GLOBAL batch and stored per-device. Scale
+        # it only when it is a fresh value: dataclasses.replace() re-runs
+        # __post_init__ with the already-scaled number, so scaling
+        # unconditionally divides again on EVERY replace() -- including ones
+        # that never touch batch_size -- and train.py calls replace() twice when
+        # --config is used, yielding global // world_size**2.
+        if self.batch_size != self._scaled_batch_size:
+            if world_size > 1:
+                print(f"Scaling batch size by {1 / world_size} for distributed training.")
+                self.batch_size = max(1, self.batch_size // world_size)
+            else:
+                print("Using batch size as is for single GPU training.")
+            self._scaled_batch_size = self.batch_size
         # Init experiments using ExperimentConfig?
         # self.train_dir = Path(self.data_dir) / "posebusters_paper/posebusters_benchmark_set/"
         # self.val_dir = Path(self.data_dir) / "posebusters_paper/astex_diverse_set/"

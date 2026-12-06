@@ -206,10 +206,22 @@ class EMAWithRampup(Callback):
             total_norm += norm
         return (total_diff / (total_norm + 1e-8)).sqrt().item()
 
-    @rank_zero_only
     def on_train_epoch_end(self, trainer: Trainer, pl_module: LightningModule) -> None:
-        drift = self.compute_ema_drift(pl_module=pl_module)
-        pl_module.log("train/ema_drift", drift, on_epoch=True)
+        # NOT @rank_zero_only: this hook calls pl_module.log(on_epoch=True), and a
+        # rank-zero-only hook would register an epoch metric on rank 0 that rank 1
+        # never registers. log(rank_zero_only=True) is Lightning's supported way to
+        # log from a single rank without the ranks disagreeing about what to reduce.
+        #
+        # This was NOT the cause of the 2-GPU hang it was first written for. That
+        # was scripts/train.py resolving WORLD_SIZE before Lightning sets it, so
+        # rank 0 kept the GLOBAL batch while rank 1 divided it; the ranks built
+        # dataloaders of different lengths and rank 0 reached epoch end first. See
+        # _resolve_world_size() in scripts/train.py. This change is kept as
+        # defensive hygiene, not as the fix.
+        if trainer.is_global_zero:
+            drift = self.compute_ema_drift(pl_module=pl_module)
+            if drift is not None:
+                pl_module.log("train/ema_drift", drift, on_epoch=True, rank_zero_only=True)
 
     @rank_zero_only
     def on_save_checkpoint(self, trainer: Trainer, pl_module: LightningModule, ckpt: dict) -> None:
