@@ -1,0 +1,113 @@
+# Two-GPU (2x RTX A6000 48GB) DDP config.
+#
+# 2-GPU DDP used to hard-hang: ranks entered mismatched collectives at the same
+# SeqNum (rank0 ALLREDUCE vs rank1 BROADCAST) and NCCL blocked for its full
+# 30min timeout. ROOT CAUSE: batch_size is GLOBAL -- RunConfig.__post_init__
+# divides it by os.environ["WORLD_SIZE"] -- but Lightning sets WORLD_SIZE inside
+# _SubprocessScriptLauncher.launch(), during Trainer.fit(), and only for the
+# children it spawns (local ranks 1..N-1). The main process stays local rank 0
+# and parsed its config before that, so rank 0 kept the GLOBAL batch while every
+# other rank divided it. With different per-device batches the ranks build
+# dataloaders of different lengths, and rank 0 -- bigger batch, fewer steps --
+# reaches the end of its epoch while rank 1 is still doing training-step
+# allreduces. Fixed by _resolve_world_size() in scripts/train.py, which sets
+# WORLD_SIZE from --devices before the first RunConfig is built.
+#
+# This also explains the old note that "20/device OOMs because rank0 carries the
+# EMA shadow model": with batch_size: 20 in local_2gpu.yaml, rank 0 genuinely
+# ran 20/device while rank 1 ran 10.
+#
+# GRADIENT-EQUIVALENT TO local_1gpu_safe.yaml: 8 global / 2 = 4/device, and
+# 4 x 2 GPUs x 5 accum = the same effective batch of 40. Every other
+# hyperparameter is identical, so a run may be resumed across the two configs.
+#
+# The 4/device OOM is a SEPARATE, unfixed problem -- the interaction graph is
+# rebuilt from noised coordinates each forward, and a high-sigma draw spikes
+# edge count ~9x (logs/TRAINING_NOTES.md). Run under logs/train_resilient.sh.
+#
+# Usage:
+#   CUDA_VISIBLE_DEVICES=0,1 DEVICES=2 CONFIG=conf/training/local_2gpu_ddp.yaml \
+#     nohup bash logs/train_resilient.sh > logs/train_2gpu.log 2>&1 &
+
+# --- Run / experiment ---
+seed: 0
+experiment: sigmadock
+# data_dir: set via CLI (e.g. ${ROOT_DST}/${PROJECT}/data/)
+train_exps:
+  - pdbbind-general
+  - pdbbind-refined
+val_exps:
+  - pdbbind-core
+test_exps:
+  - posebusters
+  - astex
+
+# --- Hardware (DDP) ---
+devices: auto
+accelerator: auto
+strategy: ddp
+cuda_precision: high
+# num_workers: set via CLI from SLURM_CPUS_PER_TASK (e.g. SLURM_CPUS_PER_TASK - 3)
+
+# --- Training loop ---
+accum_grad_batches: 5   # 4/device x 2 GPUs x 5 accum = effective batch 40, as released
+max_epochs: 256
+batch_size: 8         # GLOBAL -- config.py divides by world_size, so this is
+                      # 4/device on 2 GPUs, matching local_1gpu_safe.yaml's 4.
+                      # Chosen for OOM frequency, not correctness: 10/device
+                      # OOMs in ~12min, 5 every 47-90min, 4 every ~109min.
+                      # Smaller batches do not lower the memory ceiling, only
+                      # the chance a high-sigma batch exceeds it (the failing
+                      # allocation is the same 1.56GiB at 10/device and at
+                      # 4/device -- see logs/TRAINING_NOTES.md).
+val_cycles: 2
+ckpt_every_n_steps: 100  # crash-recovery checkpoint (~9min at 5.2s/step), so an
+                         # OOM restart rewinds minutes, not to the last validation
+cache_cycles: 8
+cache_factor: 2
+
+# --- Model / architecture ---
+sphere_channels: 128
+edge_channels: 32
+distance_expansion_dim: 32
+num_heads: 4
+num_layers: 6
+l_max_list: [3]
+m_max_list: [2]
+t_emb_dim: 32
+t_emb_scale: 512.0
+smearing_type: fourier
+radial_type: bessel
+
+# --- Loss weights ---
+trans_score_weight: 2.0
+rot_score_weight: 0.5
+rot_score_method: space
+rot_score_scaling: rms
+
+# --- Optimizer ---
+weight_decay: 0.1
+attention_dropout: 0.3
+edge_dropout: 0.1
+betas: [0.9, 0.998]
+optimizer_eps: 1.0e-08
+max_lr_start: 1.0e-4
+min_lr_start: 1.0e-5
+init_lr_start: 1.0e-6
+grad_clip: 4.0
+ema_halflife: 8
+
+# --- Structural / graph (pocket, noise, fragmentation) ---
+lig_coordinate_distance_noise: 0.0
+prot_coordinate_distance_noise: 0.02
+pocket_com_noise: 1.0
+pocket_distance_noise: 0.5
+alignment_rmsd_tolerance: 1.0
+
+# --- Flags (set true in SLURM script) ---
+force_retry: true
+include_protein_ligand_interactions: true
+pb_check: true
+random_rotation: true
+# Optional (commented in script):
+resume_from_checkpoint: null
