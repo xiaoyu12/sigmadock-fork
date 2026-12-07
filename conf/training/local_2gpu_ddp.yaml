@@ -52,21 +52,28 @@ accelerator: auto
 # `if not node_mask.any(): continue`. Any entity type absent from a batch has
 # its encoder skipped entirely, so those parameters receive no gradient.
 #
-# ligand_anchor(1), ligand_dummy(2) and the ligand_torsional_bond(3) /
-# fragment_triangulation(4) / ligand_anchor_dummy(5) edges exist ONLY for
-# ligands split into >=2 fragments. A batch in which every ligand is a single
-# rigid fragment therefore contains none of them, and plain `ddp` -- which
-# asserts the participating-parameter set is identical every iteration --
-# aborts the rank with
-#   "RuntimeError: ... parameters that were not used in producing the loss"
+# WHICH type goes absent is NOT established. Candidates, all of which exist
+# only for ligands split into >=2 (or >=3) fragments: ligand_anchor(1),
+# ligand_dummy(2), ligand_torsional_bond(3), fragment_triangulation(4),
+# ligand_anchor_dummy(5); plus inter_complex, whose edges can vanish entirely
+# when a high sigma scatters the ligand out of the pocket cutoff.
 #
-# This is inherent to a heterogeneous-graph model with per-entity encoders; it
-# is not a bug in the model, and find_unused_parameters is the intended
-# remedy. The probability scales as p^(per-device batch), p = fraction of
-# single-fragment ligands, so SMALL per-device batches make it more likely --
-# we run 4/device. Observed once in ~73k rank-0 batches on 2026-12-06, which
-# implies p ~ 6%. That also explains why upstream's slurm.yaml gets away with
-# plain `ddp`: larger per-device batches make an all-rigid batch far rarer.
+# Measured, so the arithmetic is honest: in a random sample of 400 train
+# ligands, 3.25% [95% CI 1.5-5.0%] have ZERO torsional bonds (single rigid
+# fragment). An all-rigid batch of 4 is then p^4 ~ 1 in 900k batches, but the
+# abort was seen once in ~73k rank-0 batches -- about 12x too rare. So the
+# all-rigid route is probably NOT the (only) one. Ligands with <=1 torsional
+# bond are 8% of the sample, giving 1 in ~24k batches for any type needing
+# >=3 fragments, which is the right order of magnitude.
+#
+# To settle it, run once with TORCH_DISTRIBUTED_DEBUG=DETAIL: DDP then names
+# the unused parameters. Not enabled by default -- it costs throughput.
+#
+# Either way the fix is correct and complete: find_unused_parameters handles
+# ANY unused-parameter set, so it does not depend on this diagnosis. This is
+# inherent to a heterogeneous-graph model with per-entity encoders -- not a
+# model bug -- and SMALL per-device batches make it likelier (we run 4/device),
+# which is also why upstream's slurm.yaml survives on plain `ddp`.
 #
 # Killing one rank deadlocks the survivor in a NCCL spin, exactly like a
 # single-rank OOM. Cost of the fix: DDP walks the autograd graph each
