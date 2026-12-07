@@ -45,21 +45,34 @@ test_exps:
 # --- Hardware (DDP) ---
 devices: auto
 accelerator: auto
-# NOT plain `ddp`. The score network rebuilds its interaction graph from the
-# NOISED coordinates on every forward (denoiser.py update_pos/recompute edges),
-# so which sub-modules receive gradient depends on the sigma drawn and on the
-# batch contents. Plain `ddp` asserts the set of participating parameters is
-# identical every iteration and aborts rank 0 with
+# NOT plain `ddp`. net/model.py holds one encoder PER ENTITY TYPE in three
+# nn.ModuleDicts (node_encoders, distance_encoders, chemistry_encoders), and
+# both embedding loops iterate only over the types PRESENT IN THE BATCH
+# (`data.node_entity.unique()`, and the edge-type equivalent), with an explicit
+# `if not node_mask.any(): continue`. Any entity type absent from a batch has
+# its encoder skipped entirely, so those parameters receive no gradient.
+#
+# ligand_anchor(1), ligand_dummy(2) and the ligand_torsional_bond(3) /
+# fragment_triangulation(4) / ligand_anchor_dummy(5) edges exist ONLY for
+# ligands split into >=2 fragments. A batch in which every ligand is a single
+# rigid fragment therefore contains none of them, and plain `ddp` -- which
+# asserts the participating-parameter set is identical every iteration --
+# aborts the rank with
 #   "RuntimeError: ... parameters that were not used in producing the loss"
-# the first time a batch skips a parameterised branch. Observed once after
-# ~51 min / ~14.6k steps of clean 2-GPU training on 2026-12-06; it then
-# deadlocks the surviving rank exactly like a single-rank OOM does.
-# Cost: DDP walks the autograd graph each iteration to find the unused set.
-# Gradients for the parameters that ARE used are unchanged, so this does not
-# alter the optimisation -- it only relaxes the static-graph assertion.
-# This cannot occur on 1 GPU (strategy: auto), which is why the single-GPU
-# configs do not need it. conf/training/slurm.yaml and local_2gpu.yaml carry
-# the same latent bug.
+#
+# This is inherent to a heterogeneous-graph model with per-entity encoders; it
+# is not a bug in the model, and find_unused_parameters is the intended
+# remedy. The probability scales as p^(per-device batch), p = fraction of
+# single-fragment ligands, so SMALL per-device batches make it more likely --
+# we run 4/device. Observed once in ~73k rank-0 batches on 2026-12-06, which
+# implies p ~ 6%. That also explains why upstream's slurm.yaml gets away with
+# plain `ddp`: larger per-device batches make an all-rigid batch far rarer.
+#
+# Killing one rank deadlocks the survivor in a NCCL spin, exactly like a
+# single-rank OOM. Cost of the fix: DDP walks the autograd graph each
+# iteration. Gradients for parameters that ARE used are unchanged, so the
+# optimisation is unaffected. Cannot occur on 1 GPU (strategy: auto).
+# conf/training/slurm.yaml carried the same latent bug.
 strategy: ddp_find_unused_parameters_true
 cuda_precision: high
 # num_workers: set via CLI from SLURM_CPUS_PER_TASK (e.g. SLURM_CPUS_PER_TASK - 3)
