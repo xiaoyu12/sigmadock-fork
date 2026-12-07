@@ -50,7 +50,16 @@ DEVICES="${DEVICES:-1}"
 # job sat dead with both GPUs held. The watchdog below turns that into a restart.
 # Progress is measured by periodic*.ckpt mtime, so it only arms when
 # ckpt_every_n_steps is enabled in the config.
-HANG_SECONDS="${HANG_SECONDS:-1200}"   # no checkpoint write for this long => hung
+# No checkpoint write for this long => hung. Must stay well above the LONGEST
+# legitimate gap: training stops checkpointing during a dataset cache rebuild /
+# validation. Measured legitimate gaps on this setup: 319s, 407s, 432s -- and
+# growing, so 1200 left only a ~2.8x margin and 900 only ~2.1x. Keep this at
+# roughly 3x the longest gap you have actually observed.
+# This threshold only governs a hang with NO preceding OOM, which is rare; an
+# OOM deadlock is caught far sooner by OOM_HANG_SECONDS, so raising this costs
+# essentially nothing in recovery speed and removes the risk of killing a run
+# that is merely rebuilding its cache.
+HANG_SECONDS="${HANG_SECONDS:-1800}"
 # Fast path. A deadlock that follows a CUDA OOM is unambiguous, so it does not
 # need the conservative threshold above: waiting out HANG_SECONDS cost ~16min of
 # every ~88min cycle (duty ~82%). Dropping to ~4min when a fresh OOM is in the
