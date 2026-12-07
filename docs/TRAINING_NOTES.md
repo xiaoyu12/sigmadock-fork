@@ -413,6 +413,59 @@ loop then rewrites rc to 1 so the restart proceeds. Two safe options:
 Burned once on 2026-12-06 at 17:38 (cost: one manual relaunch, no lost steps --
 the resume is from the last periodic checkpoint either way).
 
+## Overnight run, 13 OOM cycles (2026-12-06 17:40 -> 2026-12-07 10:29)
+
+First long unattended stretch after the WORLD_SIZE and DDP fixes. 16.8h,
+global_step 14,600 -> 32,000 (17,400 steps), epoch 29 -> 65.
+
+**The DDP fix holds.** Zero `not used in producing the loss` aborts in 17,400
+steps, against one within the 14,600 steps before the fix. 13 restarts, ALL
+of them OOM, all self-recovered with no human intervention.
+
+**OOM cadence (13 complete cycles):**
+
+    productive window   min 17m   median 52m   max 180m   mean 69m
+    attempt duration    min 21m   median 57m   max 3.1h
+    hang-detect latency min 240s  max 268s  (OOM fast-path threshold = 240s)
+
+The fast-path fires tightly and reliably: every one of the 13 detections landed
+within 28s of the 240s threshold. No false positives on a healthy run, and the
+plain 1800s threshold was never reached.
+
+**DUTY IS 75%, NOT THE ~92% ESTIMATED FROM ONE CYCLE.** That earlier figure
+came from a single favourable cycle and was too optimistic; this supersedes it.
+
+    elapsed                       16.8h
+    pure compute @2.59 s/step     12.5h
+    non-compute                    4.3h  = 26% of wall-clock
+    per OOM cycle                  20 min non-compute
+
+**Where the 20 min/cycle goes -- only partly attributed:**
+
+    hang detect        4.3 min   definitely OOM overhead
+    restart gap        1.0 min   definitely OOM overhead (30s wait + spawn)
+    remainder         ~15 min    NOT SEPARATED: cache rebuild + validation
+
+Only ~5.3 min/cycle (~7% of wall-clock) is provably OOM-recovery cost. The
+~15 min remainder mixes per-restart cache rebuild (which IS caused by the OOM)
+with validation cycles (which would run anyway at val_cycles: 2, ~18 times over
+these 36 epochs). Do not attribute the whole 26% to the OOM.
+
+TO SEPARATE THEM, the cheap experiment is: record the wall-clock from an
+`=== attempt N ===` line to the first `periodic.ckpt` write after it. That is
+pure restart overhead with no validation in it. The train log is NOT timestamped,
+so this needs either a timestamping wrapper on stdout (`ts`, or
+`awk '{print strftime("%H:%M:%S"), $0}'`) or a watcher sampling the ckpt mtime.
+If the rebuild turns out to dominate, persisting the dataset cache across
+restarts is the single highest-value throughput fix available -- bigger than
+anything left in the model.
+
+**ETA at the measured effective rate (3.46 s/step incl. all dead time):**
+304,691 steps remain to max_steps 336,691 -> ~12.2 days. This assumes the OOM
+rate holds; 13 cycles is the longest sample taken so far, and the windows range
+over an order of magnitude (17m to 180m), so treat it as indicative. It is a
+step-count projection only and says NOTHING about convergence.
+
 ## The comparison target is weak
 
 The released checkpoint records `monitor: loss_val/total`, `val_cycles: 2`,
