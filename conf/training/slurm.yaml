@@ -20,7 +20,11 @@ test_exps:
 # --- Hardware (DDP) ---
 devices: auto
 accelerator: auto
-strategy: ddp
+# See conf/training/local_2gpu_ddp.yaml for the full explanation: the denoiser
+# rebuilds its graph from noised coords each forward, so plain `ddp` can abort a
+# rank with "parameters that were not used in producing the loss" and deadlock
+# the rest. Revert to `ddp` if you confirm your data never triggers it.
+strategy: ddp_find_unused_parameters_true
 cuda_precision: high
 # num_workers: set via CLI from SLURM_CPUS_PER_TASK (e.g. SLURM_CPUS_PER_TASK - 3)
 
