@@ -356,6 +356,22 @@ Reproduce with $CLAUDE_JOB_DIR/tmp/frag_frac.py (reads data/pdbbind/*-set).
 TO SETTLE IT: one run with TORCH_DISTRIBUTED_DEBUG=DETAIL, which makes DDP
 name the unused parameters. Costs throughput, so it is not on by default.
 
+COST OF THE FIX -- MEASURED (2026-12-06 18:13-18:53, 8 consecutive 100-step
+checkpoint intervals, no OOM or restart in the window):
+
+    433s  262s  266s  291s  261s  259s  295s  380s
+    MIN 2.59 s/step   MEDIAN 2.66   MAX 4.33
+    baseline under plain `ddp`: 2.57 s/step steady
+    -> +1% at the minimum, +3.5% at the median
+
+find_unused_parameters is effectively free here. The spread is validation and
+cache-rebuild cycles, not DDP overhead -- which is why MIN, not the mean, is
+the comparable figure (the 2.57 baseline was derived the same way).
+
+DO NOT measure this with (global_step delta)/(wall-clock): a first attempt gave
+6.03 s/step because an OOM-kill-restart cycle and a validation pass both landed
+inside the window. That number says nothing about DDP overhead.
+
 THE FIX DOES NOT DEPEND ON THIS. find_unused_parameters handles any unused
 set, so the diagnosis is for understanding, not correctness.
 
