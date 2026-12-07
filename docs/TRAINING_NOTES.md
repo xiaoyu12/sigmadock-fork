@@ -479,9 +479,68 @@ branch reads `self.train_dataset` before it is assigned -> `AttributeError`, i.e
 code here, though the older `alphadock` codebase may have differed). The datafronts
 serialise as `None`, so nothing records which val set produced 1.8622.
 
-Worse for fidelity: upstream logged **637 steps/epoch vs 479 here**, implying a
-training set ~1.33x larger (~25,480 vs 19,158 samples) than pdbbind general+refined.
-So even a flawless run trains on different data than the release.
+### The "1.33x dataset gap" is REFUTED (2026-12-07)
+
+An earlier note claimed upstream logged 637 steps/epoch vs 479 here, implying a
+training set ~1.33x larger (~25,480 vs 19,158). Both legs of that fail.
+
+**1. Our dataset matches the paper exactly.** arXiv 2511.04854v2 (ICLR 2026),
+Sec. 3.1: "We use PDBBind v2020 ..., a curated set of 19,443 protein-ligand
+complexes ..., as our training set", and "just 19k training data-points". Our
+directories decompose to precisely that figure:
+
+    general-set 14,108 + refined-set 5,050            = 19,158  <- we train on this
+                                       + core-set 285 = 19,443  <- the paper's number
+
+We train on 19,158 and hold out the 285-entry core set for validation, which is
+what you must do. There is no missing third of the data.
+
+**2. The 637 figure is an AVERAGE, not a per-epoch count, so nothing can be
+inferred from it.** The released checkpoint has global_step 326,144 with
+epoch_progress completed=511, started=512, and batch_progress.current=361. If
+epochs had a constant length S, then 511*S + 361 = 326,144, giving S = 637.540
+-- not an integer. No integer fits:
+
+    S=637 -> 325,868 (off by -276)   S=638 -> 326,379 (+235)   S=639 -> 326,890 (+746)
+
+637.0 is just 326,144/512. The released run had variable epoch lengths (restarts
+and mid-epoch resumes, exactly as ours does), so dividing total steps by epochs
+does NOT recover samples-per-epoch. The whole inference was unsound.
+
+### What the released checkpoint actually records
+
+Read WITHOUT executing the pickle (it references `alphadock`, which is not
+installed): unzip `archive/data.pkl` and unpickle with a custom Unpickler whose
+`find_class` returns a stub and whose `persistent_load` returns None. Safe, and
+it works around the missing module.
+
+    global_step 326,144   epoch 511 (512 started)   max_steps 336,691
+    datamodule: batch_size 10 (PER-DEVICE, post-scaling), cache_factor 2,
+                cache_cycles 8, num_workers 9, seed 0
+    batch_progress.total.processed == global_step  -> accum_grad_batches = 1
+    val_loop.batch_progress.total = 35
+
+**Effective batch: ours matches the artifact.** Paper says 4x A100 80GB via DDP,
+so 10/device x 4 x accum 1 = 40. Ours is 4/device x 2 GPUs x accum 5 = 40. The
+`local_2gpu_ddp.yaml` comment "effective batch 40, as released" is correct.
+
+**The paper and the released artifact disagree with each other** -- not with us.
+Paper: "batch size of 32", "maximum of 256 epochs". Artifact: effective 40, 512
+epochs. `slurm.yaml` says batch_size 64 / max_epochs 256, matching neither. The
+shipped config is not what produced the release.
+
+**The release came from a different codebase.** The checkpoint unpickles to
+`alphadock`, a predecessor of this repo. That, not a data difference, is the
+most likely source of residual behavioural gaps.
+
+**Corroboration for the 1.8622 mystery:** the released val loop ran 35 batches.
+With the 285-entry core set at 10/device on 4 ranks that would be 8. No
+plausible batch/world-size combination yields 35 from 285, so the release
+validated on a set that is NOT pdbbind-core -- independent support for the
+conclusion below.
+
+**Paper hyperparameters that DO match slurm.yaml:** AdamW, weight decay 0.1,
+LR 1e-6 cold -> 1e-4 max (warmup 16 epochs) -> 1e-5 annealed.
 
 **Recommendation:** do not target 1.8622 -- it cannot be reconstructed from the
 artifact. Benchmark against the released checkpoint's measured behaviour
