@@ -1,0 +1,424 @@
+# SigmaDock reproduction — findings and run state
+
+Working notes from the attempt to retrain SigmaDock on a single RTX A6000 (47.4 GiB)
+and compare against the released checkpoint. `logs/` is gitignored; move anything
+worth keeping into the repo proper.
+
+## How to run / resume
+
+Two GPUs (1.88x faster per step; see the 2-GPU DDP section for the caveat):
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 DEVICES=2 CONFIG=conf/training/local_2gpu_ddp.yaml \
+  NUM_WORKERS=12 nohup bash scripts/train_resilient.sh > logs/train_2gpu.log 2>&1 &
+```
+
+One GPU:
+
+```bash
+CUDA_VISIBLE_DEVICES=1 CONFIG=conf/training/local_1gpu_safe.yaml NUM_WORKERS=24 \
+  nohup bash scripts/train_resilient.sh > logs/train_safe.log 2>&1 &
+```
+
+Both configs give the same effective batch of 40, so a run can be resumed across
+them without changing the optimization.
+
+Self-healing: on crash it relaunches from the newest of `last.ckpt` / `periodic.ckpt`
+under `experiments/sigmadock/<seed>-<timestamp>/checkpoints/`. Progress lives in those
+checkpoints, NOT in this file. Restart history: `logs/restarts.log`.
+
+On a HANG rather than a crash (the DDP single-rank-OOM deadlock), the watchdog kills
+and restarts after `HANG_SECONDS` (default 1200), armed after `HANG_GRACE` (1200).
+Lower them for a faster-cycling run; both are env vars.
+
+To stop a run by hand, SIGTERM the `scripts/train.py` process (the wrapper then sees
+rc 143 and exits without relaunching). Never `pkill -f` on a pattern that your own
+command line contains -- it matches your shell and kills it.
+
+## The OOM — root cause (confirmed by live instrumentation)
+
+`denoiser.py:756` rebuilds the protein-ligand interaction graph from the NOISED
+positions on every forward pass, and sigma is drawn per batch. At high sigma the
+ligand fragments scatter through the pocket and many protein atoms acquire ligand
+neighbours at once.
+
+Instrumenting the einsum at `so3.py:262` (tensor is `[n_edges, 14, 256]`):
+
+| batch-of-10        | edges   | tensor    |
+|--------------------|---------|-----------|
+| typical            |  12,800 | 0.17 GiB  |
+| busy               |  34,954 | 0.47 GiB  |
+| the one that OOMed | 116,712 | 1.558 GiB |
+
+That is ~11,700 edges/complex vs ~1,280 typical. The process already held 46.2 of
+47.4 GiB when the 1.56 GiB request failed.
+
+Upstream trained the same 10/device across 4 GPUs; 46 GiB fits an 80 GiB A100, which
+is why this never surfaced for the authors. It is a card-size problem, not a defect.
+
+### Batch size does NOT fix it
+
+- batch 10: OOM at 46.2 GiB after ~12 min
+- batch  5: OOM at 47.0 GiB after ~90 min (peak sat at 41.6 GiB for 13 min, then
+  jumped to 48.1 GiB in a single 20s sample)
+
+Smaller batches lower the PROBABILITY a high-sigma batch exceeds the ceiling, not the
+ceiling. The auto-restart wrapper is what makes the run viable, not the batch size.
+Cost: a crash ~every 90 min, ~14 min each (lost steps + startup) => ~15% overhead.
+
+### Batch-size sweep (measured, not predicted)
+
+| batch | plateau | within-epoch rate | crash interval | duty | effective    | ETA     |
+|-------|---------|-------------------|----------------|------|--------------|---------|
+| 10    | 46.2 GB | -                 | ~12 min        | ~46% | unusable     | -       |
+| 5     | 40.5 GB | 4.29 s/step       | ~68 min (47,90)| 83%  | 5.17 s/step  | 19.9 d  |
+| 4     | 38.4 GB | 4.83 s/step       | ~114 min       | 89%  | 5.42 s/step  | 20.9 d  |
+
+(crash cost ~14 min each: <=100 steps lost + ~7 min startup)
+
+**No batch size materially helps -- they all land at ~20-21 days.** batch 4 crashes
+less often but is 12.6% slower per step, and the two effects cancel (batch 5 is in
+fact ~5% better on raw throughput). The spike, not the plateau, decides failure.
+
+WHY batch size fails, confirmed at 05:51 on 2026-12-06: a batch-4 run OOMed on a
+**1.56 GiB** allocation -- the SAME n=116,712 edges as the original batch-10 failure.
+At batch 10 that is ~11,700 edges/complex; at batch 4 it is ~29,000/complex. So the
+spike comes from individual pathological (complex, sigma) pairs, NOT from batch
+aggregate. Shrinking the batch removes bystanders, not the offender. A single bad
+complex at high sigma can breach the ceiling on its own, which is why 10 -> 5 -> 4
+barely moved the needle and why batch 3/2 would not either.
+
+Corollary: the ONLY fix that addresses the mechanism is bounding edges per source
+atom (`MAX_NUM_NEIGHBORS`), or more GPU memory.
+
+Current setting is batch 4 x 10 accum (effective batch 40, gradients unchanged). Kept
+for OPERATIONAL reasons -- half the interruptions on an unattended multi-week run --
+not for speed.
+
+CAUTION: an earlier version of this table declared batch 4 the winner on the strength
+of "0 crashes in 1 hour". That was one incomplete interval; it crashed at 114 min and
+the verdict flipped. Do not call a crash-interval winner on a single window.
+
+Note the diminishing returns: dropping 5 -> 4 moved the plateau only 40.5 -> 38.4 GB,
+not the ~7 GB predicted. The allocator's reserved high-water mark tracks the largest
+spike seen, so shrinking the batch does not buy proportional headroom. Batch size
+modulates crash FREQUENCY, never the ceiling -- do not expect batch 3 to fix it.
+
+The only lever that attacks the mechanism is tightening `MAX_NUM_NEIGHBORS` (32 -> 16),
+which bounds the spike directly but changes the graph the model sees (the release
+trained with NO cap) -- a fidelity-for-stability trade, not a free win.
+
+## Hypotheses that were tested and REFUTED
+
+Recorded so nobody re-runs them:
+
+- **Large pockets.** All 19,158 pockets: median 489, max 1,333 atoms (2.7x). Zero
+  entries at >=3x median.
+- **Giant peptide ligands.** All 194 ligands >=245 atoms are rejected by
+  `MAX_TORSIONAL_BONDS=20` (they have 53-85) and silently swapped by `force_retry`.
+  They never reach the model.
+- **`force_retry` causing the DDP desync.** `__getitem__` always returns a sample, so
+  both ranks see identical batch *counts*. (True, and the real desync was batch
+  *size*, not count -- see bug 7.)
+- **The EMA `on_train_epoch_end` logging causing the DDP desync.** Plausible and
+  wrong; the cause was `WORLD_SIZE` resolution order. See bug 7.
+- **Dataloader starvation.** Raising workers 10 -> 24 lifted GPU utilisation 21% ->
+  47% but changed step rate not at all (4.26 -> 4.29 s/step, both measured strictly
+  within an epoch). GPU "utilisation" only reports kernel residency; do not optimise
+  against it.
+
+## Bugs found and fixed
+
+1. `conf/training/slurm.yaml` LRs (`1e-4`) parsed as STRINGS under YAML 1.1 and crash
+   AdamW. The shipped config never ran. Fixed + numeric coercion in `scripts/train.py`.
+2. `RunConfig.__post_init__` rescaled `batch_size` on every `dataclasses.replace()`,
+   decaying it geometrically (32 -> 10 -> 5 -> 2). Fixed with `_scaled_batch_size`.
+3. `--resume_from_checkpoint auto` looks in `args.exp_dir/"checkpoints"` but
+   ModelCheckpoint writes to `experiments/<exp>/<seed>-<ts>/checkpoints/`, so it finds
+   nothing and SILENTLY RESTARTS FROM STEP 0. Pass the path explicitly.
+4. Checkpoints were only written at validation (~45 min) while crashes come every
+   ~90 min at batch 5 / ~12 min at batch 10. Added opt-in `ckpt_every_n_steps`
+   (default 0 = off, so no behaviour change for anyone else).
+5. PyTorch 2.6 flipped `torch.load` to `weights_only=True`; these checkpoints store
+   `pathlib.PosixPath` in hyper_parameters, so EVERY resume died with
+   `UnpicklingError` and the wrapper crash-looped. Fixed via `weights_only=False`.
+   NOTE: the wrapper logged "resuming from ..." and looked healthy -- only a live
+   kill-and-restore test exposed it.
+6. `--max_epochs 512` binds before `--max_steps`: this fork does 479 steps/epoch, so
+   the run would have stopped at 245,248 steps -- 75% of the release -- looking
+   complete. Now step-bound.
+7. **The 2-GPU DDP hang: `WORLD_SIZE` resolved too early.** `batch_size` is a
+   GLOBAL batch; `RunConfig.__post_init__` divides it by `os.environ["WORLD_SIZE"]`.
+   Lightning sets `WORLD_SIZE` in `_SubprocessScriptLauncher.launch()`
+   (`strategies/launchers/subprocess_script.py:126`) -- during `Trainer.fit()`, and
+   only in the env of the children it spawns for local ranks 1..N-1 (line 128). The
+   main process stays local rank 0 and parsed its config long before that, so
+   **rank 0 kept the global batch while every other rank divided it.** Verified
+   directly: same config, `WORLD_SIZE` unset -> `batch_size=8`; `WORLD_SIZE=2` ->
+   `batch_size=4`.
+   Different per-device batches => dataloaders of different lengths => rank 0
+   (bigger batch, fewer steps) reaches epoch end while rank 1 is still doing
+   training-step allreduces => exactly the observed rank0-ALLREDUCE /
+   rank1-BROADCAST mismatch at the same SeqNum and the 30 min NCCL timeout.
+   Fixed by `_resolve_world_size()` in `scripts/train.py`, which sets `WORLD_SIZE`
+   from `--devices` (handling `auto`/`-1`/list/str) before the first `RunConfig` is
+   built, and never overwrites a value Lightning already set.
+   This also retro-explains the old note that "20/device OOMs because rank0 carries
+   the EMA shadow model": with `local_2gpu.yaml`'s `batch_size: 20`, rank 0 really
+   did run 20/device while rank 1 ran 10.
+8. `callbacks.py` `on_train_epoch_end` was `@rank_zero_only` while calling
+   `pl_module.log(on_epoch=True)`. Changed to `trainer.is_global_zero` +
+   `log(rank_zero_only=True)`. **This was first believed to be the cause of the hang
+   and it was not** -- see bug 7. Kept as defensive hygiene; it is not the fix.
+
+## 2-GPU DDP (measured 2026-12-06)
+
+**Throughput.** 2.57 s/step steady-state on 2x A6000 at 4/device vs 4.83 s/step on
+one GPU: a 1.88x speedup, close to ideal. Measured from periodic.ckpt write
+intervals (100 steps apart), discarding the first two warmup intervals.
+
+**The WORLD_SIZE fix works.** Both ranks now resolve 4/device, register cleanly,
+restore from checkpoint, and train with no NCCL/watchdog signature. See bug 7.
+
+**VERIFIED: epoch-boundary survival.** An epoch completed under 2-GPU DDP at
+global_step 7600: `epoch` 14 -> 15, `epoch_progress.completed` 14 -> 15,
+`batch_progress.current` reset (new epoch began, 105 batches in), training continued,
+and zero NCCL / Watchdog / Traceback signatures in the log. `on_train_epoch_end`
+runs on both ranks without desyncing. This is the condition the old hang failed.
+
+(Mid-epoch resume behaviour is inconsistent between attempts and was NOT worth
+chasing: the 7100 resume appeared to restart the epoch near batch 0, the 7500 resume
+restored its position and finished the epoch ~100 steps later. Either way global_step
+advances monotonically and max_steps is what binds, so training progress is not lost.
+Do not rely on "steps since resume" to predict an epoch boundary -- read
+`fit_loop.epoch_progress.completed` from the checkpoint instead.)
+
+**NEW BLOCKER: a single-rank OOM DEADLOCKS the job under DDP.** When rank 1 OOMed,
+rank 1 parked in `futex_do_wait` still holding 48 GB and rank 0 spun at ~87% CPU in
+an NCCL busy-wait. **Neither process exited**, so the wrapper never saw an exit code
+and could not restart; the job sat dead with both GPUs held (confirmed: zero
+checkpoint progress for 8.5 min, killed manually).
+
+This matters more than the 1.88x: on one GPU an OOM is a ~30s restart, but on two it
+is an indefinite hang. Mitigated by a **hang watchdog** added to
+`scripts/train_resilient.sh`: if no `periodic*.ckpt` write happens for `HANG_SECONDS`
+(default 1200), it SIGTERMs then SIGKILLs the rank-0 process and its descendants.
+Because a watchdog kill surfaces as rc 143 -- which the wrapper would otherwise read
+as a deliberate Ctrl-C -- a flag file disambiguates it into a restartable rc 1.
+Verified synthetically (hung stand-in process -> detected, killed, rc 143 -> 1).
+The watchdog arms only after `HANG_GRACE` (default 1200s) and only when
+`ckpt_every_n_steps` is enabled, since it measures progress by checkpoint mtime.
+
+**The watchdog had two bugs of its own, found when it first fired for real
+(2026-12-06 11:22).** It killed rank 0 and released GPU 0, but left 25 orphaned
+rank-1 processes holding 42.8 GB on GPU 1, and the next attempt started into an
+occupied GPU. Causes:
+
+1. It killed only `pgrep -P $TRAIN_PID` (direct children). Once rank 0 dies,
+   Lightning's rank>0 children are re-parented to init and `pgrep -P` can no
+   longer see them. Now the FULL descendant tree is captured *while rank 0 is
+   still alive*, via a recursive `descendants()`.
+2. The main loop killed the watchdog subshell as soon as `wait` returned, which
+   cut off the `sleep 30; kill -KILL` escalation mid-sleep -- so a
+   SIGTERM-resistant rank survived. The loop now `wait`s for the watchdog when
+   the hung flag is set instead of killing it.
+
+Also added `wait_for_gpus_free()`, which blocks (bounded at 180s, then warns)
+until no process matching this run's `--config` is left, so a restart can never
+begin into memory the previous attempt never released.
+Both fixes verified synthetically: a 5-process tree with a SIGTERM-ignoring
+parent -> all 5 dead, parent reaped by SIGKILL (rc 137), rc mapped to 1.
+
+**First measured OOM cycle on 2 GPUs (provisional -- ONE cycle, do not treat as
+settled):**
+
+| | |
+|---|---|
+| productive | 09:54:34 -> ~11:06:52 = 72 min, 3.23 s/step |
+| deadlock before watchdog fired | ~16 min (941s threshold + poll interval) |
+| cycle | 88 min, duty ~82% |
+| effective | ~3.94 s/step vs 5.45 single-GPU => ~1.38x net |
+| ETA at that rate | ~15 days vs ~21 single-GPU |
+
+Most of the lost 18% was watchdog latency, not the OOM. IMPLEMENTED: the
+watchdog now scans the training log (only the bytes added since the last poll,
+so it stays cheap over weeks) and, when an `OutOfMemoryError` is newer than the
+last checkpoint write, drops the kill threshold from `HANG_SECONDS` to
+`OOM_HANG_SECONDS` (240s). Expected duty ~82% -> ~94%.
+
+It also no longer uses a blanket `sleep HANG_GRACE` before arming. It arms as
+soon as THIS attempt writes a checkpoint -- far more precise -- and falls back to
+HANG_GRACE only for a hang that happens before the first checkpoint. Staleness is
+measured from max(last checkpoint, attempt start), so a checkpoint left by a
+PREVIOUS attempt cannot be mistaken for progress. Poll interval 60s -> 30s.
+
+Verified on three cases with compressed timings: OOM in log -> fires at the fast
+threshold; no OOM -> fires at the plain one; stale previous-attempt checkpoint ->
+does not arm on it, falls back to grace, then measures from attempt start.
+
+The wrapper lives at `scripts/train_resilient.sh` (tracked). The old gitignored
+copy under `logs/` has been deleted.
+
+**OOM fast-path measured live (2026-12-06 13:21-13:26), one cycle:**
+
+```
+13:21:54  last checkpoint
+13:25:57  HUNG: OOM then no checkpoint write for 243s (limit 240s) -- killing
+13:26:27  escalation done, exit rc=1   (exactly the 30s SIGTERM->SIGKILL window)
+13:26:57  attempt 1 resuming
+```
+
+Dead time per OOM cycle **986s -> 303s** (the 12:05-12:21 cycle, same hardware,
+same failure, without the fast path, took 16m26s). Duty ~82% -> **~92%**,
+against the ~94% predicted. Effective ~3.03 s/step vs 5.45 single-GPU =>
+**~1.80x net**, up from 1.38x; ETA ~11.4 days vs ~21.
+
+Caveats: ONE cycle each side, and the productive rate (~2.8 s/step here) varies
+with where validation falls. Do not treat as settled.
+
+TRAP WHEN WATCHING THIS: the escalation deliberately takes 30s, so for ~30s
+after the HUNG line there are 0 matching processes AND a GPU still holding
+memory. That is mid-teardown, not a failure -- wait for the `exit rc=` line
+before concluding anything.
+
+**Threshold margins (why the fast path cannot kill a healthy run).** Training
+legitimately stops checkpointing during a dataset cache rebuild / validation:
+measured gap **319s** (15:25:55 -> 15:31:14), with both GPUs fluctuating
+normally and memory LOW (15GB/9GB) -- nothing like the deadlock signature of one
+GPU pinned at ~48GB/0% and the other at a constant 100%.
+
+319s is under HANG_SECONDS (900) but OVER OOM_HANG_SECONDS (240). That is safe
+only because the fast path requires an `OutOfMemoryError` NEWER than the last
+checkpoint, and a CUDA OOM here always propagates out of training_step and kills
+the rank -- there is no retry-on-OOM anywhere in this stack. So "fresh OOM in the
+log" implies "the job is already dead". If anyone ever adds OOM-retry logic, this
+assumption breaks and the fast path must be reconsidered.
+
+The opposite ordering is harmless: if a rank OOMs and the survivor still manages
+one more checkpoint before deadlocking, `oom_at < ref` and the fast path simply
+does not engage, falling back to 900s. Slower, never wrong.
+
+RULE OF THUMB: keep HANG_SECONDS at roughly 3x the longest legitimate
+no-checkpoint gap you have observed. **These gaps GROW as the run proceeds** --
+measured 319s, then 407s, then 432s within a few hours -- so this is not a
+set-and-forget number. The script default is now 1800; the live run was launched
+with an explicit 900, which had fallen to a ~2.1x margin.
+
+NOTE: the live run must be RELAUNCHED to pick up a new HANG_SECONDS -- the value
+is read once at wrapper start, and an OOM restart reuses the running wrapper. Do
+the relaunch at an OOM restart so it costs nothing extra.
+
+**Recommendation is NOT yet settled.** 2 GPUs are 1.88x faster per step but double
+the OOM exposure per unit time, and each OOM now costs a watchdog timeout
+(HANG_SECONDS) instead of ~30s. Whether that nets out ahead of the single-GPU run
+needs an effective-rate measurement over several OOM cycles -- do not declare a
+winner from one window (the batch-4-vs-5 mistake, above).
+
+## Failure mode #4: unused parameters under plain `ddp` (2026-12-06 17:32)
+
+Not an OOM. Rank 0 died with a Python traceback:
+
+    RuntimeError: It looks like your LightningModule has parameters that were
+    not used in producing the loss returned by training_step. ... set
+    `strategy='ddp_find_unused_parameters_true'`
+
+raised from `DistributedDataParallel._pre_forward` -> `reducer._rebuild_buckets()`.
+
+WHY IT IS DATA-DEPENDENT -- IDENTIFIED FROM SOURCE (corrects my first guess).
+My initial attribution to the per-batch sigma draw / noised-coordinate graph
+rebuild was WRONG. The real mechanism is in `net/model.py`: it holds one
+encoder PER ENTITY TYPE in three nn.ModuleDicts (`node_encoders`,
+`distance_encoders`, `chemistry_encoders`), and both embedding loops iterate
+only over the types present in the batch --
+
+    node_names = {idx_to_name[idx.item()] for idx in data.node_entity.unique()}
+    ...
+    if not node_mask.any(): continue
+
+-- so any entity type absent from a batch has its encoder skipped entirely and
+its parameters receive no gradient.
+
+WHICH TYPE -- NOT ESTABLISHED, and my first arithmetic was wrong. Candidates
+are the types that exist only for ligands split into >=2 (or >=3) fragments:
+ligand_anchor(1), ligand_dummy(2), ligand_torsional_bond(3),
+fragment_triangulation(4), ligand_anchor_dummy(5); plus inter_complex, whose
+edges can vanish when a high sigma scatters the ligand past the pocket cutoff.
+
+MEASURED (400 random train ligands, nice'd, 2026-12-06): 3.25% have ZERO
+torsional bonds, 95% CI [1.5%, 5.0%] -- my predicted 6% is outside that CI.
+P(all-rigid batch of 4) = 1 in ~900k batches, vs 1 in ~73k observed: the
+all-rigid route is ~12x too rare to be the sole explanation. Ligands with <=1
+torsional bond are 8% of the sample -> 1 in ~24k batches for any entity type
+requiring >=3 fragments, which IS the right order. Torsional-bond histogram
+of the sample: {0:13, 1:19, 2:27, 3:39, 4:40, 5:26, 6:43, 7:26, ...}.
+Reproduce with $CLAUDE_JOB_DIR/tmp/frag_frac.py (reads data/pdbbind/*-set).
+
+TO SETTLE IT: one run with TORCH_DISTRIBUTED_DEBUG=DETAIL, which makes DDP
+name the unused parameters. Costs throughput, so it is not on by default.
+
+THE FIX DOES NOT DEPEND ON THIS. find_unused_parameters handles any unused
+set, so the diagnosis is for understanding, not correctness.
+
+NOT A MODEL BUG. This is inherent to a heterogeneous-graph model with
+per-entity encoders; find_unused_parameters is the intended remedy, not a
+workaround. Note it also means the 1-GPU runs are unaffected in correctness,
+only in that they never trip the assertion.
+
+IMPACT. Killing one rank deadlocks the survivor in a NCCL spin, identical in
+symptom to the single-rank OOM: one GPU near-idle, the other pinned at 100%,
+no further checkpoint writes. The OOM fast-path does NOT cover it (no
+`OutOfMemoryError` in the log), so recovery falls back to the plain
+HANG_SECONDS=1800 threshold -- ~30 min lost per occurrence rather than ~5.
+
+FIX. `strategy: ddp_find_unused_parameters_true` in `local_2gpu_ddp.yaml` and
+`slurm.yaml` (commit 1bc3212). Cannot occur on 1 GPU, where strategy is `auto`.
+Gradients for parameters that ARE used are unchanged, so this does not alter
+the optimisation; the cost is an autograd-graph walk per iteration.
+
+STILL OPEN -- worth understanding, not just suppressing: *which* parameters go
+unused, and on what inputs. `TORCH_DISTRIBUTED_DEBUG=DETAIL` makes DDP name
+them in the log, at a throughput cost, so it is not on by default. Seen once
+so far; frequency unknown.
+
+## Handing a config change over to a live run -- DO NOT SIGTERM the trainer
+
+`kill -TERM` on the trainer makes the wrapper's main loop see rc=143, which it
+treats as a deliberate user interrupt:
+
+    === interrupted (rc=143), not restarting ===
+
+and the loop EXITS. This is correct behaviour for a Ctrl-C, and it is how the
+watchdog path differs: the watchdog touches `$HUNG_FLAG` first, and the main
+loop then rewrites rc to 1 so the restart proceeds. Two safe options:
+
+  1. `touch logs/.hung_<wrapper_pid>` BEFORE killing the tree, or
+  2. kill the tree, let the wrapper exit, and relaunch it by hand.
+
+Burned once on 2026-12-06 at 17:38 (cost: one manual relaunch, no lost steps --
+the resume is from the last periodic checkpoint either way).
+
+## The comparison target is weak
+
+The released checkpoint records `monitor: loss_val/total`, `val_cycles: 2`,
+`batch_size: 10` -- all matching the harness used here -- and `best_model_score
+1.8622`. But measured on `pdbbind-core` the released weights score **1.3960 +/- 0.0366
+raw (n=5)** and **1.1895 +/- 0.0183 EMA (n=3)**, loading `strict=True` with zero
+missing/unexpected keys.
+
+The 0.47 gap is UNEXPLAINED. Ruled out: a `data.py:665` random-split fallback (that
+branch reads `self.train_dataset` before it is assigned -> `AttributeError`, i.e. dead
+code here, though the older `alphadock` codebase may have differed). The datafronts
+serialise as `None`, so nothing records which val set produced 1.8622.
+
+Worse for fidelity: upstream logged **637 steps/epoch vs 479 here**, implying a
+training set ~1.33x larger (~25,480 vs 19,158 samples) than pdbbind general+refined.
+So even a flawless run trains on different data than the release.
+
+**Recommendation:** do not target 1.8622 -- it cannot be reconstructed from the
+artifact. Benchmark against the released checkpoint's measured behaviour
+(1.3960 raw / 1.1895 EMA on pdbbind-core), same harness both sides.
+
+## Throughput
+
+4.29 s/step within-epoch; ~4.54 s/step including validation; ~15% crash overhead.
+=> **~20 days** for 336,691 steps on one GPU. Working 2-GPU DDP would be ~10.

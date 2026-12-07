@@ -15,13 +15,13 @@
 # one allocation). The SAME 1.56GiB allocation kills the run at 10/device and at
 # 4/device, so a smaller batch only lowers the ODDS of a spike clearing the
 # ceiling, it does not lower the ceiling. Measured OOM intervals: 10 -> ~12min,
-# 5 -> 47-90min, 4 -> ~109min. Run under logs/train_resilient.sh, which resumes.
+# 5 -> 47-90min, 4 -> ~109min. Run under scripts/train_resilient.sh, which resumes.
 # Gradient math is unchanged: the effective batch is still 40.
 #
 # Cost: ~5.45 s/step effective (incl. restart downtime) => ~21 days for 336,691.
 #
 # Usage:
-#   CONFIG=conf/training/local_1gpu_safe.yaml nohup bash logs/train_resilient.sh \
+#   CONFIG=conf/training/local_1gpu_safe.yaml nohup bash scripts/train_resilient.sh \
 #     > logs/train.log 2>&1 &
 
 # --- Run / experiment ---
@@ -51,7 +51,7 @@ batch_size: 4         # per-device. Chosen for OOM frequency, not correctness:
                       # 10 -> OOM in ~12min, 5 -> OOM every 47-90min (~20% of
                       # wall-clock lost to restarts). Smaller batches do not lower
                       # the memory ceiling, only the chance a high-sigma batch
-                      # exceeds it (see logs/TRAINING_NOTES.md). Effective batch
+                      # exceeds it (see docs/TRAINING_NOTES.md). Effective batch
                       # stays 40 via accumulation, so gradients are unchanged.
 val_cycles: 2
 ckpt_every_n_steps: 100  # crash-recovery checkpoint (~9min at 5.2s/step), so an

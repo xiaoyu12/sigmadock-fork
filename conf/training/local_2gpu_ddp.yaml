@@ -23,11 +23,11 @@
 #
 # The 4/device OOM is a SEPARATE, unfixed problem -- the interaction graph is
 # rebuilt from noised coordinates each forward, and a high-sigma draw spikes
-# edge count ~9x (logs/TRAINING_NOTES.md). Run under logs/train_resilient.sh.
+# edge count ~9x (docs/TRAINING_NOTES.md). Run under scripts/train_resilient.sh.
 #
 # Usage:
 #   CUDA_VISIBLE_DEVICES=0,1 DEVICES=2 CONFIG=conf/training/local_2gpu_ddp.yaml \
-#     nohup bash logs/train_resilient.sh > logs/train_2gpu.log 2>&1 &
+#     nohup bash scripts/train_resilient.sh > logs/train_2gpu.log 2>&1 &
 
 # --- Run / experiment ---
 seed: 0
@@ -94,7 +94,7 @@ batch_size: 8         # GLOBAL -- config.py divides by world_size, so this is
                       # Smaller batches do not lower the memory ceiling, only
                       # the chance a high-sigma batch exceeds it (the failing
                       # allocation is the same 1.56GiB at 10/device and at
-                      # 4/device -- see logs/TRAINING_NOTES.md).
+                      # 4/device -- see docs/TRAINING_NOTES.md).
 val_cycles: 2
 ckpt_every_n_steps: 100  # crash-recovery checkpoint (~9min at 5.2s/step), so an
                          # OOM restart rewinds minutes, not to the last validation
