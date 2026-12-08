@@ -35,6 +35,8 @@ To stop a run by hand, SIGTERM the `scripts/train.py` process (the wrapper then 
 rc 143 and exits without relaunching). Never `pkill -f` on a pattern that your own
 command line contains -- it matches your shell and kills it.
 
+## OOM: RESOLVED 2026-12-08 -- see "The real cause" below.
+
 ## OOM: the recorded root cause is REFUTED (2026-12-07)
 
 The section below attributes the OOM to the protein-ligand graph exploding at
@@ -114,7 +116,7 @@ vs fp32 over a few hundred steps + peak memory) before trusting it. Unlike
 tightening MAX_NUM_NEIGHBORS, it is not a fidelity-for-stability trade on the
 graph -- but it IS a numerics change.
 
-## The OOM — root cause (confirmed by live instrumentation)
+## The OOM — the PRE-INSTRUMENTATION claim (mechanism WRONG, see above and below)
 
 `denoiser.py:756` rebuilds the protein-ligand interaction graph from the NOISED
 positions on every forward pass, and sigma is drawn per batch. At high sigma the
@@ -186,6 +188,65 @@ modulates crash FREQUENCY, never the ceiling -- do not expect batch 3 to fix it.
 The only lever that attacks the mechanism is tightening `MAX_NUM_NEIGHBORS` (32 -> 16),
 which bounds the spike directly but changes the graph the model sees (the release
 trained with NO cap) -- a fidelity-for-stability trade, not a free win.
+
+## The real cause: ligand_v2v is O(F^2) in fragments (2026-12-08, SOLVED)
+
+The tracer from 6eab9a0 captured 29 OOM events (`logs/oom_trace.jsonl`). Every
+one of them says the same thing. Worst-case record:
+
+| edge family        | failing | normal      | factor |
+|--------------------|---------|-------------|--------|
+| **ligand_v2v**     |  73,766 | 102-200     | ~500x  |
+| **ligand_v2a**     |  20,736 | 230-258     | ~85x   |
+| complex_lv2pv      |  10,272 | 844-1,538   | ~8x    |
+| inter_complex      |   1,566 | 938-1,432   | NORMAL |
+| protein_v2v        |   1,018 | 1,376-2,704 | NORMAL |
+
+Across all 29 events: ligand_v2v alone is 67% of all edges, ligand_v2v+ligand_v2a
+is 86%, and inter_complex/protein_v2v are normal in EVERY failing batch. Largest
+event 217,884 edges. `max_sigT` is pinned at ~1.000 throughout.
+
+MECHANISM: ligand_v2v is near-complete over ligand VIRTUAL nodes (one per
+fragment), so it grows as O(F^2) and nothing downstream bounds it. Measured on
+150 random training complexes: p50=5, p90=10, p99=12, **max=13** virtual nodes.
+The failing batches carry **272-384** -- 21-30x the observed maximum -- which
+squares into ~74k edges where a normal complex gives 25-170.
+
+`MAX_TORSIONAL_BONDS` does not catch these: it bounds rotatable bonds on the
+INPUT MOLECULE, not the fragment count the fragmenter actually emits.
+
+FIX (3068057): `MAX_LIGAND_VIRTUAL_NODES = 48` in oracle.py, enforced in
+`SigmaDataset.__getitem__` beside the torsional check, so rejects take the same
+`force_retry` path. ~3.7x the observed max, ~6x below the pathological range.
+Verified: 60 consecutive samples all accepted, max 13.
+
+### Correcting the 2026-12-07 elimination argument
+
+The refutation above concluded "no reachable graph has that many edges, so
+116,712 was probably not a raw edge count." **That inference was wrong.** It was
+a raw edge count -- the traces show 109k-218k directly. The error was scope: the
+probes measured the protein-ligand families and NORMAL ligands, and never asked
+what a pathological ligand does to the ligand-internal graph. Every individual
+measurement in that section still holds (MAX_NUM_NEIGHBORS really is inert); the
+conclusion drawn from them over-reached. Instrumenting the real run was the step
+that settled it, as that section predicted.
+
+### Why it became a 7-hour outage, not a normal OOM cycle
+
+Resume is deterministic and `cache_cycles: 8` recycles each sample, so one
+pathological complex was redrawn every attempt and OOMed BEFORE the first
+checkpoint at step 100. The watchdog's 240s OOM fast-path needs a checkpoint
+newer than the attempt start, so it could not arm and fell back to the 1200s
+grace: every attempt burned 1203s for zero progress, 03:35 -> 10:43. Fixed
+separately -- the watchdog now also arms on an OOM newer than the attempt start,
+and measures the deadline from the OOM itself.
+
+### Still open
+
+`precision: bf16-mixed` remains untried and is now a pure headroom lever rather
+than a fix. The 116,712 x 14 x 256 x 4 = 1.558 GiB arithmetic still holds, so it
+would still roughly halve activation memory -- validate against fp32 on a short
+run before trusting it (see the numerics caveat above).
 
 ## Hypotheses that were tested and REFUTED
 

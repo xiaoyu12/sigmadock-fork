@@ -171,10 +171,24 @@ while [ "$attempt" -le "$MAX_RESTARTS" ]; do
       CKW="$(ls -t experiments/sigmadock/*/checkpoints/periodic*.ckpt 2>/dev/null | head -1)"
       ck_t=0; [ -n "$CKW" ] && ck_t=$(stat -c %Y "$CKW" 2>/dev/null || echo 0)
 
-      # Arm once THIS attempt has checkpointed (precise), or after HANG_GRACE
-      # (fallback, for a hang that happens before the first checkpoint).
+      # Arm once THIS attempt has checkpointed (precise), or as soon as it has
+      # OOMed, or after HANG_GRACE (fallback for a hang with neither signal).
+      #
+      # The OOM clause closes a real gap: an attempt that dies BEFORE its first
+      # checkpoint used to be unarmable, so it waited out the full HANG_GRACE
+      # even though an OOM had already killed it. On 2026-12-08 that turned a
+      # recoverable crash into a 7-hour silent outage -- every attempt burned
+      # 1203s for zero progress, logging "OOM then no checkpoint write for
+      # 1201s (limit 240s)": the limit was right, the ARMING was what stalled.
+      #
+      # Safe because a CUDA OOM always kills the rank in this stack (there is no
+      # retry-on-OOM anywhere), so an OOM newer than the attempt start means the
+      # attempt is already dead. REVISIT THIS IF ANYONE ADDS OOM-RETRY LOGIC.
+      # A process that OOMs and then exits cleanly never reaches the kill: the
+      # loop ends as soon as TRAIN_PID does.
       if [ "$armed" -eq 0 ]; then
-        if [ "$ck_t" -gt "$started" ] || [ $(( now - started )) -ge "$HANG_GRACE" ]; then
+        if [ "$ck_t" -gt "$started" ] || [ "$oom_at" -gt "$started" ] \
+             || [ $(( now - started )) -ge "$HANG_GRACE" ]; then
           armed=1
         fi
       fi
@@ -183,6 +197,13 @@ while [ "$attempt" -le "$MAX_RESTARTS" ]; do
         # Measure staleness from the newer of (last checkpoint, attempt start),
         # so a checkpoint left by a PREVIOUS attempt cannot look like progress.
         ref=$ck_t; [ "$ref" -lt "$started" ] && ref=$started
+        # If this attempt never checkpointed but DID OOM, measure from the OOM
+        # itself, so the deadline is a consistent "OOM_HANG_SECONDS to exit on
+        # its own" rather than a countdown from the attempt start that a long
+        # cache rebuild has already eaten.
+        if [ "$ck_t" -lt "$started" ] && [ "$oom_at" -gt "$started" ]; then
+          ref=$oom_at
+        fi
         age=$(( now - ref ))
         threshold="$HANG_SECONDS"; why="no checkpoint write"
         if [ "$oom_at" -ge "$ref" ] && [ "$oom_at" -gt 0 ]; then
