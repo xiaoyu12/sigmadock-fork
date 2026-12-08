@@ -429,6 +429,14 @@ def main() -> None:  # noqa: C901
         deterministic=args.deterministic,
         callbacks=all_callbacks,
         max_epochs=max_epochs,
+        # An explicit --max_steps must also STOP training, not just shape the LR
+        # schedule above: Lightning stops at whichever of max_steps / max_epochs
+        # comes first, and without this the Trainer only ever saw max_epochs, so
+        # `--max_steps 336691 --max_epochs 800` ran to 800 epochs. Lightning
+        # counts optimizer steps (global_step), the same unit as the released
+        # checkpoint's 326,144. The value derived from max_epochs above is NOT
+        # passed: it ignores accum_grad_batches, so it is no stopping point.
+        max_steps=args.max_steps if args.max_steps is not None else -1,
         log_every_n_steps=min(100, len(train_datafront) // (args.batch_size * args.world_size)),
         val_check_interval=args.val_check_interval,
         check_val_every_n_epoch=None,
