@@ -84,3 +84,7 @@ dmypy.json
 
 # Benchmark data
 /data/
+
+# SLURM job logs and sampling outputs
+/slurm_logs/
+/sampling_output/

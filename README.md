@@ -271,26 +271,28 @@ GNINA/Vinardo and PoseBusters are **defaults**, not a requirement for **how** yo
 
 ## SLURM
 
-Example scripts live in `slurm/`. See `slurm/README.md` for usage.
+Example scripts live in `slurm/`. They are set up for the CSUSM HPC `GPU` partition (8x RTX A5500 24GB per node); edit the `#SBATCH` directives for other clusters.
 
 **Quick start:**
 
 ```bash
-# 1. Create env (once)
+# 1. Create env (once; fine on the login node)
 bash slurm/env_setup.sh
+mkdir -p slurm_logs   # Slurm does not create the log directory
 
-# 2. Training
+# 2. Training: 8 GPUs, conf/training/slurm_a5500.yaml, auto-resumes after a crash/OOM
 export DATA_DIR=/path/to/data
 sbatch slurm/train.sh
+#   continue a previous run: RESUME_CKPT=experiments/sigmadock/<run>/checkpoints/last.ckpt sbatch slurm/train.sh
 
 # 3. Sampling (optional: EXPERIMENT=posebusters or astex; omit for CSV / explicit inference.* paths)
 export CKPT_DIR=/path/to/checkpoint.ckpt
 export DATA_DIR=/path/to/data
 export EXPERIMENT=posebusters
-sbatch slurm/sample.sh
+sbatch slurm/sample.sh                       # add --array=0-39%8 for one seed per task
 ```
 
-Edit `#SBATCH` directives in each script for your cluster (partition, output paths, etc.).
+Compute nodes cannot reach wandb.ai, so training logs offline; run `wandb sync` from the login node afterwards.
 
 ---
 

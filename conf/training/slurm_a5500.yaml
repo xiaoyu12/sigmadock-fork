@@ -1,0 +1,140 @@
+# SLURM config for the CSUSM HPC GPU partition: RTX A5500, 24 GB (23.6 GiB usable),
+# 8 per node. Used by slurm/train.sh.
+#
+# MEMORY ON THIS CARD IS UNMEASURED. The local configs were sized for a 48 GB
+# A6000: 4-5/device ran ~18.5 GiB steady but OOMed every ~1-2h at 46-47 GiB.
+# The cause was a few ligands that fragment into hundreds of virtual nodes
+# (ligand_v2v grows as O(F^2)); MAX_LIGAND_VIRTUAL_NODES=128 now rejects them
+# (commits 3068057, fe3cc1f, docs/TRAINING_NOTES.md). That fix was not yet
+# validated on a long run, and 24 GB leaves half the headroom, so:
+#   8 GPUs -> 1/device  (default in slurm/train.sh; most headroom)
+#   4 GPUs -> 2/device
+# Check slurm_logs/ for the restart rate before committing to a 7-day job.
+# slurm/train.sh restarts from the newest checkpoint on a crash, so each OOM
+# costs at most ckpt_every_n_steps of progress plus startup time.
+#
+# batch_size is GLOBAL (RunConfig divides it by world size). 8 global x 5 accum =
+# effective batch 40 for ANY GPU count that divides 8, i.e. gradient-equivalent to
+# local_1gpu_safe.yaml and local_2gpu_ddp.yaml; a run can resume across them.
+#
+# strategy: ddp_find_unused_parameters_true -- see local_2gpu_ddp.yaml for why
+# plain `ddp` can abort a rank on this heterogeneous-graph model.
+#
+# Usage: sbatch slurm/train.sh   (sets --config, --data_dir, --devices, --num_workers)
+
+seed: 0
+experiment: sigmadock
+# data_dir: set via CLI (e.g. ${ROOT_DST}/${PROJECT}/data/)
+train_exps:
+  - pdbbind-general
+  - pdbbind-refined
+val_exps:
+  - pdbbind-core
+test_exps:
+  - posebusters
+  - astex
+
+# --- Hardware (DDP) ---
+devices: auto
+accelerator: auto
+# NOT plain `ddp`. net/model.py holds one encoder PER ENTITY TYPE in three
+# nn.ModuleDicts (node_encoders, distance_encoders, chemistry_encoders), and
+# both embedding loops iterate only over the types PRESENT IN THE BATCH
+# (`data.node_entity.unique()`, and the edge-type equivalent), with an explicit
+# `if not node_mask.any(): continue`. Any entity type absent from a batch has
+# its encoder skipped entirely, so those parameters receive no gradient.
+#
+# WHICH type goes absent is NOT established. Candidates, all of which exist
+# only for ligands split into >=2 (or >=3) fragments: ligand_anchor(1),
+# ligand_dummy(2), ligand_torsional_bond(3), fragment_triangulation(4),
+# ligand_anchor_dummy(5); plus inter_complex, whose edges can vanish entirely
+# when a high sigma scatters the ligand out of the pocket cutoff.
+#
+# Measured, so the arithmetic is honest: in a random sample of 400 train
+# ligands, 3.25% [95% CI 1.5-5.0%] have ZERO torsional bonds (single rigid
+# fragment). An all-rigid batch of 4 is then p^4 ~ 1 in 900k batches, but the
+# abort was seen once in ~73k rank-0 batches -- about 12x too rare. So the
+# all-rigid route is probably NOT the (only) one. Ligands with <=1 torsional
+# bond are 8% of the sample, giving 1 in ~24k batches for any type needing
+# >=3 fragments, which is the right order of magnitude.
+#
+# To settle it, run once with TORCH_DISTRIBUTED_DEBUG=DETAIL: DDP then names
+# the unused parameters. Not enabled by default -- it costs throughput.
+#
+# Either way the fix is correct and complete: find_unused_parameters handles
+# ANY unused-parameter set, so it does not depend on this diagnosis. This is
+# inherent to a heterogeneous-graph model with per-entity encoders -- not a
+# model bug -- and SMALL per-device batches make it likelier (we run 4/device),
+# which is also why upstream's slurm.yaml survives on plain `ddp`.
+#
+# Killing one rank deadlocks the survivor in a NCCL spin, exactly like a
+# single-rank OOM. Cost of the fix: DDP walks the autograd graph each
+# iteration. Gradients for parameters that ARE used are unchanged, so the
+# optimisation is unaffected. Cannot occur on 1 GPU (strategy: auto).
+# conf/training/slurm.yaml carried the same latent bug.
+strategy: ddp_find_unused_parameters_true
+cuda_precision: high
+# num_workers: set via CLI from SLURM_CPUS_PER_TASK (e.g. SLURM_CPUS_PER_TASK - 3)
+
+# --- Training loop ---
+accum_grad_batches: 5   # 8 global x 5 accum = effective batch 40, as released
+max_epochs: 256
+batch_size: 8         # GLOBAL -- config.py divides by world_size, so this is
+                      # 1/device on 8 GPUs, 2/device on 4.
+                      # Chosen for OOM frequency, not correctness: 10/device
+                      # OOMs in ~12min, 5 every 47-90min, 4 every ~109min.
+                      # Smaller batches do not lower the memory ceiling, only
+                      # the chance a high-sigma batch exceeds it (the failing
+                      # allocation is the same 1.56GiB at 10/device and at
+                      # 4/device -- see docs/TRAINING_NOTES.md).
+val_cycles: 2
+ckpt_every_n_steps: 100  # crash-recovery checkpoint (~9min at 5.2s/step), so an
+                         # OOM restart rewinds minutes, not to the last validation
+cache_cycles: 8
+cache_factor: 2
+
+# --- Model / architecture ---
+sphere_channels: 128
+edge_channels: 32
+distance_expansion_dim: 32
+num_heads: 4
+num_layers: 6
+l_max_list: [3]
+m_max_list: [2]
+t_emb_dim: 32
+t_emb_scale: 512.0
+smearing_type: fourier
+radial_type: bessel
+
+# --- Loss weights ---
+trans_score_weight: 2.0
+rot_score_weight: 0.5
+rot_score_method: space
+rot_score_scaling: rms
+
+# --- Optimizer ---
+weight_decay: 0.1
+attention_dropout: 0.3
+edge_dropout: 0.1
+betas: [0.9, 0.998]
+optimizer_eps: 1.0e-08
+max_lr_start: 1.0e-4
+min_lr_start: 1.0e-5
+init_lr_start: 1.0e-6
+grad_clip: 4.0
+ema_halflife: 8
+
+# --- Structural / graph (pocket, noise, fragmentation) ---
+lig_coordinate_distance_noise: 0.0
+prot_coordinate_distance_noise: 0.02
+pocket_com_noise: 1.0
+pocket_distance_noise: 0.5
+alignment_rmsd_tolerance: 1.0
+
+# --- Flags (set true in SLURM script) ---
+force_retry: true
+include_protein_ligand_interactions: true
+pb_check: true
+random_rotation: true
+# Optional (commented in script):
+resume_from_checkpoint: null

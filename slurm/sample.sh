@@ -1,46 +1,63 @@
 #!/bin/bash -l
 #
-# SigmaDock sampling job. Customize SBATCH directives and variables for your cluster.
+# SigmaDock sampling job for the CSUSM HPC GPU partition (RTX A5500 24GB).
 #
-# Usage: sbatch slurm/sample.sh
-# For array jobs: sbatch --array=0-39%8 slurm/sample.sh
+# Usage:
+#   mkdir -p slurm_logs                       # Slurm will NOT create it; job dies silently without it
+#   CKPT_DIR=checkpoints/sample_checkpoint_0.ckpt DATA_DIR=/path/to/data EXPERIMENT=posebusters sbatch slurm/sample.sh
+#   # One seed per array task (independent, reproducible draws):
+#   ... sbatch --array=0-39%8 slurm/sample.sh
+#   # Custom inference (no EXPERIMENT): pass Hydra overrides after the script name, e.g.
+#   CKPT_DIR=... sbatch slurm/sample.sh inference.inference_datafront=notebooks/dummy_data/inference_datafront.csv
 #
-# Required: Set CKPT_DIR to your model checkpoint path.
-# Optional: PROJECT_DIR, DATA_DIR, OUTPUT_DIR, CONDA_ENV, EXPERIMENT (if set, e.g. posebusters or astex; unset = custom inference — set inference.inference_datafront or inference.ligand_sdf+inference.protein_pdb in extra args / yaml)
+# Required: CKPT_DIR (checkpoint file). Optional: PROJECT_DIR, DATA_DIR, OUTPUT_DIR,
+# CONDA_ENV, EXPERIMENT (posebusters, astex, ...), SCORING (vinardo|vina|null).
 #
-# ------------------------------- SBATCH (customize for your cluster) -------------------------------
+# ------------------------------- SBATCH -------------------------------
 #SBATCH --job-name=sigmadock-sampling
+#SBATCH --partition=GPU
 #SBATCH --nodes=1
-#SBATCH --gpus=1
+#SBATCH --gres=gpu:A5500:1
 #SBATCH --ntasks-per-node=1
-#SBATCH --cpus-per-task=4
-#SBATCH --time=01:00:00
-#SBATCH --output=slurm_logs/%j.out
-#SBATCH --error=slurm_logs/%j.err
-# For array jobs, uncomment:
-# #SBATCH --array=0-39
+#SBATCH --cpus-per-task=8
+#SBATCH --mem=48G
+#SBATCH --time=04:00:00
+#SBATCH --output=slurm_logs/%x-%A_%a.out
+#SBATCH --error=slurm_logs/%x-%A_%a.err
+
+set -u
 
 # ------------------------------- Configuration -------------------------------
-PROJECT_DIR="${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-.}}"
+PROJECT_DIR="${PROJECT_DIR:-${SLURM_SUBMIT_DIR:-$PWD}}"
 CKPT_DIR="${CKPT_DIR:?Set CKPT_DIR to your model checkpoint path}"
 DATA_DIR="${DATA_DIR:-${PROJECT_DIR}/data}"
 OUTPUT_DIR="${OUTPUT_DIR:-${PROJECT_DIR}/sampling_output}"
 CONDA_ENV="${CONDA_ENV:-sigmadock}"
 EXPERIMENT="${EXPERIMENT:-}"
-
+SCORING="${SCORING:-vinardo}"
 TASK_ID=${SLURM_ARRAY_TASK_ID:-0}
 
 cd "${PROJECT_DIR}" || exit 1
-mkdir -p slurm_logs
 
-# ------------------------------- Conda -------------------------------
-if command -v conda &>/dev/null; then
-  source "$(conda info --base)/etc/profile.d/conda.sh"
-  conda activate "${CONDA_ENV}" || { echo "ERROR: failed to activate ${CONDA_ENV}"; exit 1; }
+# ------------------------------- Environment -------------------------------
+if ! command -v conda &>/dev/null && [[ -f "${HOME}/miniforge3/etc/profile.d/conda.sh" ]]; then
+  source "${HOME}/miniforge3/etc/profile.d/conda.sh"
+fi
+source "$(conda info --base)/etc/profile.d/conda.sh"
+conda activate "${CONDA_ENV}" || { echo "ERROR: failed to activate ${CONDA_ENV}"; exit 1; }
+export PYTHONUNBUFFERED=1 PYTHONWARNINGS=ignore
+
+# vina/vinardo rescoring shells out to gnina (installed by slurm/env_setup.sh).
+if [[ "${SCORING}" != "null" ]] && ! command -v gnina &>/dev/null; then
+  echo "WARNING: gnina not on PATH -- disabling ${SCORING} rescoring (postprocessing.scoring=null)."
+  SCORING=null
 fi
 
+echo "=== $(date -Is) job ${SLURM_JOB_ID:-local} task ${TASK_ID} on $(hostname)"
+nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
+
 # ------------------------------- Run sampling -------------------------------
-# num_seeds=1 for reproducibility. Add experiment=posebusters (or astex, etc.) for a named benchmark.
+# num_seeds=1 + seed=array task id: each task is an independent, reproducible draw.
 SAMPLING_ARGS=(
   ckpt="${CKPT_DIR}"
   data_dir="${DATA_DIR}"
@@ -51,10 +68,12 @@ SAMPLING_ARGS=(
   hardware.devices=auto
   num_seeds=1
   graph.fragmentation_strategy=canonical
+  data.num_workers="$(( ${SLURM_CPUS_PER_TASK:-4} - 1 ))"
+  postprocessing.scoring="${SCORING}"
   hydra.run.dir="${OUTPUT_DIR}/hydra_out"
 )
 if [[ -n "${EXPERIMENT}" ]]; then
   SAMPLING_ARGS+=(experiment="${EXPERIMENT}" experiments.sdf_regex=".*ligands.sdf$")
 fi
 
-python scripts/sample.py "${SAMPLING_ARGS[@]}"
+python scripts/sample.py "${SAMPLING_ARGS[@]}" "$@"
