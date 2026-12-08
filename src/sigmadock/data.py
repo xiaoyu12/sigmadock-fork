@@ -38,7 +38,7 @@ from sigmadock.chem.parsing import (
 from sigmadock.chem.processing import get_global_interaction_graph, get_global_ligand_graph, get_global_protein_graph
 from sigmadock.core.loaders import CustomDataLoader
 from sigmadock.datafronts import DataFront
-from sigmadock.oracle import MAX_TORSIONAL_BONDS, MAX_WEIGHT
+from sigmadock.oracle import MAX_LIGAND_VIRTUAL_NODES, MAX_TORSIONAL_BONDS, MAX_WEIGHT
 from sigmadock.torch_utils import (
     CachedRecycleWrapper,
     IterableCachedRecycleWrapper,  # noqa (Deprecated)
@@ -496,6 +496,19 @@ class SigmaDataset(Dataset):
 
             # Extend torchdata info with virtual node padding
             num_lig_virtual = sum([len(v) for k, v in frag_info["virtual_nodes"].items()])
+
+            # Reject ligands that fragment into absurdly many pieces: ligand_v2v is
+            # near-complete over these nodes, so edges grow as O(F^2). This is the
+            # measured cause of the training OOM -- see MAX_LIGAND_VIRTUAL_NODES.
+            if (
+                MAX_LIGAND_VIRTUAL_NODES > 0
+                and num_lig_virtual > MAX_LIGAND_VIRTUAL_NODES
+                and not self.skip_bounds_check
+            ):
+                raise ValueError(
+                    f"Ligand for sample {idx} fragments into {num_lig_virtual} virtual nodes "
+                    f"(max {MAX_LIGAND_VIRTUAL_NODES}); ligand_v2v would be ~{num_lig_virtual**2} edges."
+                )
             frag_torchdata["overconstrained_anchors"] = torch.cat(
                 [frag_torchdata.get("overconstrained_anchors"), torch.zeros(num_lig_virtual)]
             )

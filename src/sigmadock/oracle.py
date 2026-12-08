@@ -343,3 +343,22 @@ MAX_WEIGHT: float = 750
 # released run used 4 GPUs at the same 10/device; 46GB fits an 80GB A100, which
 # is why upstream never hit this. Set to -1 to disable.
 MAX_NUM_NEIGHBORS: int = 32
+
+# Reject a ligand that fragments into absurdly many pieces. ligand_v2v is a
+# near-complete graph over ligand VIRTUAL nodes (one per fragment), so its edge
+# count grows as O(F^2) and nothing downstream bounds it.
+#
+# Measured on 150 random training complexes: p50=5, p90=10, p99=12, MAX=13
+# virtual nodes. The OOM traces (logs/oom_trace.jsonl, 29 events) show the
+# failing batches carrying ~272-384 -- 21-30x that maximum, giving 73,766
+# ligand_v2v edges where a normal complex gives ~25-170. Across all 29 events
+# ligand_v2v+ligand_v2a is 86% of all edges, while inter_complex and
+# protein_v2v are entirely normal.
+#
+# MAX_TORSIONAL_BONDS does NOT catch these: it bounds rotatable bonds on the
+# input molecule, not the fragment count the fragmenter actually emits.
+#
+# 48 is ~3.7x the observed maximum and ~6x below the pathological range, so it
+# rejects only true outliers. Rejected samples take the existing force_retry
+# path, exactly like the MAX_TORSIONAL_BONDS rejection. Set to -1 to disable.
+MAX_LIGAND_VIRTUAL_NODES: int = 48
