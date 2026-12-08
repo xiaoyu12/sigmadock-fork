@@ -1,5 +1,5 @@
 # SLURM config for the CSUSM HPC GPU partition: RTX A5500, 24 GB (23.6 GiB usable),
-# 8 per node. Used by slurm/train.sh.
+# 8 per node but at most 7 schedulable (see slurm/train.sh). Used by slurm/train.sh.
 #
 # MEMORY ON THIS CARD IS UNMEASURED. The local configs were sized for a 48 GB
 # A6000: 4-5/device ran ~18.5 GiB steady but OOMed every ~1-2h at 46-47 GiB.
@@ -7,8 +7,8 @@
 # (ligand_v2v grows as O(F^2)); MAX_LIGAND_VIRTUAL_NODES=128 now rejects them
 # (commits 3068057, fe3cc1f, docs/TRAINING_NOTES.md). That fix was not yet
 # validated on a long run, and 24 GB leaves half the headroom, so:
-#   8 GPUs -> 1/device  (default in slurm/train.sh; most headroom)
-#   4 GPUs -> 2/device
+#   4 GPUs -> 2/device  (default in slurm/train.sh)
+#   2 GPUs -> 4/device  (the A6000 per-device batch; least headroom)
 # Check slurm_logs/ for the restart rate before committing to a 7-day job.
 # slurm/train.sh restarts from the newest checkpoint on a crash, so each OOM
 # costs at most ckpt_every_n_steps of progress plus startup time.
@@ -80,7 +80,7 @@ cuda_precision: high
 accum_grad_batches: 5   # 8 global x 5 accum = effective batch 40, as released
 max_epochs: 256
 batch_size: 8         # GLOBAL -- config.py divides by world_size, so this is
-                      # 1/device on 8 GPUs, 2/device on 4.
+                      # 2/device on 4 GPUs, 4/device on 2.
                       # Chosen for OOM frequency, not correctness: 10/device
                       # OOMs in ~12min, 5 every 47-90min, 4 every ~109min.
                       # Smaller batches do not lower the memory ceiling, only

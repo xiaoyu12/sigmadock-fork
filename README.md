@@ -271,7 +271,7 @@ GNINA/Vinardo and PoseBusters are **defaults**, not a requirement for **how** yo
 
 ## SLURM
 
-Example scripts live in `slurm/`. They are set up for the CSUSM HPC `GPU` partition (8x RTX A5500 24GB per node); edit the `#SBATCH` directives for other clusters.
+Example scripts live in `slurm/`. They are set up for the CSUSM HPC `GPU` partition (RTX A5500 24GB; at most 7 of each node's 8 GPUs are schedulable); edit the `#SBATCH` directives for other clusters.
 
 **Quick start:**
 
@@ -280,7 +280,7 @@ Example scripts live in `slurm/`. They are set up for the CSUSM HPC `GPU` partit
 bash slurm/env_setup.sh
 mkdir -p slurm_logs   # Slurm does not create the log directory
 
-# 2. Training: 8 GPUs, conf/training/slurm_a5500.yaml, auto-resumes after a crash/OOM
+# 2. Training: 4 GPUs, conf/training/slurm_a5500.yaml, auto-resumes after a crash/OOM
 export DATA_DIR=/path/to/data
 sbatch slurm/train.sh
 #   continue a previous run: RESUME_CKPT=experiments/sigmadock/<run>/checkpoints/last.ckpt sbatch slurm/train.sh

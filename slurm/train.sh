@@ -1,13 +1,18 @@
 #!/bin/bash -l
 #
 # SigmaDock training job for the CSUSM HPC GPU partition (gpu[001-005]:
-# 8x RTX A5500 24GB, 64 cores, ~477 GiB per node; Slurm 21.08).
+# RTX A5500 24GB, 64 cores, ~477 GiB per node; Slurm 21.08).
+#
+# Each node has 8 GPUs but Slurm hands out at most 7: the cluster's gres.conf
+# omits /dev/nvidia7. A --gres=gpu:A5500:8 job gets 7 and its srun step then
+# fails with "Invalid generic resource (gres) specification". Default is 4 GPUs
+# (2/device, effective batch 40); 7 would not divide the global batch of 8.
 #
 # Usage:
 #   mkdir -p slurm_logs                       # Slurm will NOT create it; job dies silently without it
 #   DATA_DIR=/path/to/data sbatch slurm/train.sh
-#   # Fewer GPUs (2/device on 4 GPUs -- see conf/training/slurm_a5500.yaml):
-#   DATA_DIR=... sbatch --gres=gpu:A5500:4 --ntasks-per-node=4 slurm/train.sh
+#   # 2 GPUs (4/device -- see conf/training/slurm_a5500.yaml):
+#   DATA_DIR=... sbatch --gres=gpu:A5500:2 --ntasks-per-node=2 slurm/train.sh
 #   # Continue a run from a previous job:
 #   DATA_DIR=... RESUME_CKPT=experiments/sigmadock/<run>/checkpoints/last.ckpt sbatch slurm/train.sh
 #   # Extra train.py flags go after the script name:
@@ -25,10 +30,10 @@
 #SBATCH --job-name=sigmadock-training
 #SBATCH --partition=GPU
 #SBATCH --nodes=1
-#SBATCH --gres=gpu:A5500:8
-#SBATCH --ntasks-per-node=8
-#SBATCH --cpus-per-task=7
-#SBATCH --mem=400G
+#SBATCH --gres=gpu:A5500:4
+#SBATCH --ntasks-per-node=4
+#SBATCH --cpus-per-task=12
+#SBATCH --mem=240G
 #SBATCH --time=7-00:00:00
 #SBATCH --output=slurm_logs/%x-%j.out
 #SBATCH --error=slurm_logs/%x-%j.err
@@ -73,6 +78,17 @@ NUM_WORKERS="${NUM_WORKERS:-$(( ${SLURM_CPUS_PER_TASK:-4} - 1 ))}"
 
 echo "=== $(date -Is) job ${SLURM_JOB_ID:-local} on $(hostname): ${NGPUS} GPU(s), ${NUM_WORKERS} workers/rank, config ${CONFIG}"
 nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
+
+# Slurm can grant fewer GPUs than requested (see the gres.conf note above);
+# srun would then fail with a cryptic gres error, so say what happened.
+if [[ -n "${CUDA_VISIBLE_DEVICES:-}" ]]; then
+  GOT=$(tr ',' '\n' <<< "${CUDA_VISIBLE_DEVICES}" | grep -c .)
+  if (( GOT != NGPUS )); then
+    echo "ERROR: ${NGPUS} tasks per node but Slurm granted ${GOT} GPU(s) (CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES})."
+    echo "       This cluster schedules at most 7 GPUs per node; request <= 7 and keep --ntasks-per-node equal to it."
+    exit 1
+  fi
+fi
 
 # Newest checkpoint written by THIS job (so a fresh run never grabs an old run's).
 JOB_START=$(date +%s)
