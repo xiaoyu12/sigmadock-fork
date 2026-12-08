@@ -23,6 +23,18 @@ CUDA_VISIBLE_DEVICES=1 CONFIG=conf/training/local_1gpu_safe.yaml NUM_WORKERS=24 
 Both configs give the same effective batch of 40, so a run can be resumed across
 them without changing the optimization.
 
+USE THE COMMAND ABOVE VERBATIM. Do not reconstruct it from a running process's
+/proc/<pid>/environ -- on 2026-12-08 a restart did exactly that, missed DEVICES
+and NUM_WORKERS, and came up SILENTLY single-GPU: `DEVICES="${DEVICES:-1}"` in
+the wrapper defaults to 1, and nothing in the log flags it except
+"Starting with 1 processes". That is not cosmetic: batch_size is GLOBAL and
+divided by world_size, so 1 GPU runs 8/device instead of 4/device -- DOUBLE the
+per-device memory, i.e. the exact OOM pressure the fragment cap exists to
+relieve. After any restart, confirm:
+
+    grep "Starting with" logs/train_2gpu.log | tail -1   # want "2 processes"
+    nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l   # want 2
+
 Self-healing: on crash it relaunches from the newest of `last.ckpt` / `periodic.ckpt`
 under `experiments/sigmadock/<seed>-<timestamp>/checkpoints/`. Progress lives in those
 checkpoints, NOT in this file. Restart history: `logs/restarts.log`.
