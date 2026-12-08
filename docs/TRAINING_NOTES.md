@@ -35,6 +35,85 @@ To stop a run by hand, SIGTERM the `scripts/train.py` process (the wrapper then 
 rc 143 and exits without relaunching). Never `pkill -f` on a pattern that your own
 command line contains -- it matches your shell and kills it.
 
+## OOM: the recorded root cause is REFUTED (2026-12-07)
+
+The section below attributes the OOM to the protein-ligand graph exploding at
+high sigma. Four measurements on the real pipeline say that cannot be it. The
+section is kept for its batch-size sweep (still valid), but its MECHANISM is
+wrong. Probes: $CLAUDE_JOB_DIR/tmp/{oom_probe,oom_tail,v2v_probe,edge_breakdown,dyn2}.py
+
+**1. MAX_NUM_NEIGHBORS=32 is INERT -- it never binds.** Measured contacts per
+protein atom (the quantity the cap bounds) across sigma 0-8 A on real
+coordinates: depth_max 2.5-6.7, depth_mean 1.2-2.1. `edges_cap == edges_raw` at
+every sigma, for every complex tried, including 148-atom ligands. The cKDTree is
+built on LIGAND atoms and queried per PROTEIN atom, so the cap bounds DEPTH
+(ligand neighbours per protein atom) and never BREADTH (how many protein atoms
+have any contact). Breadth is what grows: 42 -> 153 while depth FALLS. The cap
+is on the wrong side of the query. That is why tightening it did nothing -- and
+why 32 -> 16 would also do nothing. Do not spend more time on it.
+
+**2. Protein-ligand edges are far too small to be the spike.** Of 108 complexes
+with >100-atom ligands, the worst produces 2,342 inter_complex edges, and ALL
+108 are removed by MAX_TORSIONAL_BONDS=20 before they reach the model (0/108
+survive). Real surviving complexes give ~200-500.
+
+**3. Dynamic edges do NOT grow with sigma -- they SHRINK.** Rebuilding the
+dynamic graph on fragment-wise rigid displacements, exactly as the denoiser
+does (cutoffs 4.0/15.0/10.0 A / dimensional_scale):
+
+    sigma(A)   0.0   0.7   1.4   2.7   5.4   10.8
+    dynamic    240   239   233   230   204    184     <- decreasing
+    max        500   504   446   638   422    520
+
+The dominant dynamic family is inter_fragments, not inter_complex. As the
+ligand scatters it leaves the pocket and makes FEWER contacts, which is the
+opposite of the recorded claim.
+
+**4. The whole graph cannot reach the logged size.** Real per-type breakdown
+(40 complexes):
+
+    protein_v2v  494 (45%)   protein_bonds 380 (34%)   ligand_bonds 66
+    ligand_v2a    56         fragment_triangulation 45  ligand_v2v 33
+    TOTAL/complex: p50 1,111  p90 1,540  max 1,798
+
+p50 1,111 matches this file's own "typical ~1,280/complex", so the probe is
+faithful. Worst case static+dynamic is ~1,738/complex -> **~7,000 for a batch of
+4, against the logged 116,712 -- a 17x gap.**
+
+`protein_v2v` is worth knowing about independently: an 18 A cutoff between
+residue-level virtual nodes makes it a near-COMPLETE graph (measured density
+0.78 of residues^2), so it is the largest family and scales quadratically with
+pocket size. But pockets are bounded (median 489, max 1,333 atoms, 2.73x), so it
+cannot deliver 17x either.
+
+### What this leaves
+
+The memory spike is NOT produced by graph construction. n=116,712 at
+`so3.py:262` is a real tensor dim (`[n, 14, C]`, and 14 = lmax 3 / mmax 2
+coefficients checks out), but no reachable graph has that many edges, so either
+that figure was captured somewhere the first dim is not raw edges (edges x heads,
+or a different call site), or it came from a path these probes do not exercise --
+note StructuralConfig defaults `include_protein_ligand_interactions: False`
+whereas training sets it True.
+
+DECISIVE NEXT EXPERIMENT -- instrument the REAL run, not another synthetic probe:
+log `(sigma, n_edges_by_type, n_nodes, torch.cuda.max_memory_allocated())` at the
+top of the denoiser forward, and dump the last record on OOM. One crash then
+names the quantity that blows up. Synthetic probes have now been pushed as far
+as they go.
+
+PRACTICAL LEVER, independent of the diagnosis: training runs in **full fp32**
+(`RunConfig.precision = None` -> Lightning "32-true"; `cuda_precision: high` only
+sets TF32 matmul, not activation dtype). The logged failure was a 1.558 GiB
+allocation, and 116,712 x 14 x 256 x 4 bytes = 1.558 GiB exactly -- i.e. fp32.
+`precision: bf16-mixed` keeps fp32 weights/grads and casts only forward
+activations, roughly halving activation memory WITHOUT touching the graph the
+model sees. Untried. Risk: bf16 has 8 mantissa bits and this is an SE(3)
+equivariant net with Wigner-D rotations, so validate on a short run (loss curve
+vs fp32 over a few hundred steps + peak memory) before trusting it. Unlike
+tightening MAX_NUM_NEIGHBORS, it is not a fidelity-for-stability trade on the
+graph -- but it IS a numerics change.
+
 ## The OOM — root cause (confirmed by live instrumentation)
 
 `denoiser.py:756` rebuilds the protein-ligand interaction graph from the NOISED
