@@ -1,3 +1,7 @@
+import json
+import os
+import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,6 +18,92 @@ from sigmadock.oracle import HPARAMS
 from sigmadock.torch_utils.utils import (
     replace_batch_edge_attribute,
 )  # add_batch_node_attribute,
+
+# --- OOM tracer -------------------------------------------------------------
+# Records what the forward was holding when a CUDA OOM kills the rank. The OOM
+# is NOT reproducible from synthetic probes: the measured graph tops out near
+# 7k edges for a batch of 4, while the logged failure reported 116,712 (see
+# docs/TRAINING_NOTES.md, "the recorded OOM root cause is REFUTED"). So capture
+# it from the real run instead of guessing.
+#
+# Everything here is SYNC-FREE on the hot path: only tensor .shape (a Python
+# tuple), host-side allocator counters, and one tiny bincount whose result is
+# kept as a GPU tensor. No .item()/.cpu() until a dump actually happens, so the
+# tracer cannot serialise the stream or change timing. Only small derived
+# tensors are retained, never the batch, so it cannot hold memory alive and
+# make the OOM worse.
+#
+# Disable with SIGMADOCK_OOM_TRACE=0; redirect with SIGMADOCK_OOM_TRACE_FILE.
+_OOM_TRACE = os.getenv("SIGMADOCK_OOM_TRACE", "1").lower() not in ("0", "false", "no")
+_OOM_TRACE_FILE = os.getenv("SIGMADOCK_OOM_TRACE_FILE", "logs/oom_trace.jsonl")
+_OOM_RING: deque = deque(maxlen=4)
+_OOM_ERRORS = tuple(
+    e
+    for e in (getattr(torch, "OutOfMemoryError", None), getattr(torch.cuda, "OutOfMemoryError", None))
+    if e is not None
+) or (RuntimeError,)
+
+
+def _oom_capture(batch: Data | Batch, t: torch.Tensor, sigmas: dict[str, torch.Tensor] | None) -> None:
+    """Append one sync-free snapshot of the current forward to the ring."""
+    if not _OOM_TRACE:
+        return
+    try:
+        ei = getattr(batch, "edge_index", None)
+        ee = getattr(batch, "edge_entity", None)
+        rec = {
+            "wall": time.time(),
+            "n_edges": int(ei.shape[1]) if ei is not None else -1,
+            "n_nodes": int(batch.num_nodes),
+            "batch_size": int(t.shape[0]) if t is not None and t.dim() > 0 else 1,
+            # kept as GPU tensors; resolved to numbers only on dump
+            "_t": t.detach() if t is not None else None,
+            "_sigmas": {k: v.detach() for k, v in sigmas.items()} if isinstance(sigmas, dict) else None,
+            "_edges_by_type": torch.bincount(ee.detach().reshape(-1), minlength=32) if ee is not None else None,
+        }
+        if torch.cuda.is_available():
+            rec["cuda_alloc_GiB"] = torch.cuda.memory_allocated() / 2**30
+            rec["cuda_reserved_GiB"] = torch.cuda.memory_reserved() / 2**30
+            rec["cuda_max_alloc_GiB"] = torch.cuda.max_memory_allocated() / 2**30
+        _OOM_RING.append(rec)
+    except Exception:  # tracing must never break training
+        pass
+
+
+def _oom_dump(exc: BaseException) -> None:
+    """Resolve the ring to plain numbers and emit it. Called only once, on OOM."""
+    if not _OOM_TRACE:
+        return
+    try:
+        rank = os.getenv("LOCAL_RANK", os.getenv("RANK", "0"))
+        out = []
+        for rec in _OOM_RING:
+            r = {k: v for k, v in rec.items() if not k.startswith("_")}
+            try:
+                if rec.get("_t") is not None:
+                    r["t"] = [round(float(x), 4) for x in rec["_t"].flatten().tolist()]
+                if rec.get("_sigmas"):
+                    r["sigmas"] = {
+                        k: [round(float(x), 4) for x in v.flatten().tolist()] for k, v in rec["_sigmas"].items()
+                    }
+                if rec.get("_edges_by_type") is not None:
+                    counts = rec["_edges_by_type"].tolist()
+                    names = {v: k for k, v in HPARAMS.edge_entity.entity_indices.items()}
+                    r["edges_by_type"] = {names.get(i, str(i)): c for i, c in enumerate(counts) if c}
+            except Exception as e:  # the GPU may already be unusable
+                r["resolve_error"] = repr(e)
+            out.append(r)
+        payload = {"rank": rank, "error": repr(exc)[:400], "records": out}
+        text = json.dumps(payload, default=str)
+        print(f"[OOM-TRACE rank {rank}] {text}", flush=True)
+        try:
+            Path(_OOM_TRACE_FILE).parent.mkdir(parents=True, exist_ok=True)
+            with open(_OOM_TRACE_FILE, "a") as fh:
+                fh.write(text + "\n")
+        except OSError:
+            pass
+    except Exception:
+        pass
 
 
 class SigmaDockDenoiser(nn.Module):
@@ -1122,6 +1212,24 @@ class SigmaDockDenoiser(nn.Module):
         batch: Data | Batch,
         **model_kwargs: dict[str, Any],
     ) -> dict[str, torch.Tensor]:
+        """Run the training forward, dumping the OOM tracer if CUDA runs out.
+
+        The dump names what the failing forward was actually holding -- edge
+        counts BY TYPE, node count, sigma, and allocator state -- which is the
+        one measurement that synthetic probes could not supply. See _oom_capture.
+        """
+        try:
+            return self._forward_inner(batch, **model_kwargs)
+        except _OOM_ERRORS as exc:
+            if "out of memory" in str(exc).lower() or exc.__class__.__name__ == "OutOfMemoryError":
+                _oom_dump(exc)
+            raise
+
+    def _forward_inner(
+        self,
+        batch: Data | Batch,
+        **model_kwargs: dict[str, Any],
+    ) -> dict[str, torch.Tensor]:
         """
         Forward pass for the denoiser. Used only for training.
         Args:
@@ -1157,6 +1265,9 @@ class SigmaDockDenoiser(nn.Module):
 
         # Update batch with new positions (also normalized pos_0) and optional interactions
         batch = self._update_batch(batch=batch, pos_0=pos_0, pos_t=pos_t)
+
+        # Graph is final here; snapshot it for the OOM tracer (sync-free).
+        _oom_capture(batch, t, sigmas)
 
         # Compute the forces and indices for the ligands
         lig_pseudoforces, forces_idxs = self._compute_forces(
