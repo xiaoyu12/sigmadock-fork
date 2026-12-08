@@ -348,17 +348,25 @@ MAX_NUM_NEIGHBORS: int = 32
 # near-complete graph over ligand VIRTUAL nodes (one per fragment), so its edge
 # count grows as O(F^2) and nothing downstream bounds it.
 #
-# Measured on 150 random training complexes: p50=5, p90=10, p99=12, MAX=13
-# virtual nodes. The OOM traces (logs/oom_trace.jsonl, 29 events) show the
-# failing batches carrying ~272-384 -- 21-30x that maximum, giving 73,766
-# ligand_v2v edges where a normal complex gives ~25-170. Across all 29 events
-# ligand_v2v+ligand_v2a is 86% of all edges, while inter_complex and
-# protein_v2v are entirely normal.
+# Measured on 700 random training complexes with the torsional filter ACTIVE
+# (i.e. the distribution training actually sees):
+#     p50=5  p95=10  p99=13  p99.9=54  max=143
+# The OOM traces (logs/oom_trace.jsonl, 29 events) show the failing batches
+# carrying 272-384 virtual nodes -> 73,766-147,510 ligand_v2v edges, where a
+# normal complex gives 25-170. Across all 29 events ligand_v2v+ligand_v2a is 86%
+# of all edges while inter_complex and protein_v2v are entirely normal.
 #
 # MAX_TORSIONAL_BONDS does NOT catch these: it bounds rotatable bonds on the
 # input molecule, not the fragment count the fragmenter actually emits.
 #
-# 48 is ~3.7x the observed maximum and ~6x below the pathological range, so it
-# rejects only true outliers. Rejected samples take the existing force_retry
-# path, exactly like the MAX_TORSIONAL_BONDS rejection. Set to -1 to disable.
-MAX_LIGAND_VIRTUAL_NODES: int = 48
+# Calibration: there is a clean gap between the legitimate tail (p99=13, a
+# single outlier at 143) and the pathological cluster (272+). EVERY cap from 48
+# to 128 rejects exactly the same 1/700 = 0.14%, so the choice is a margin
+# decision, not a data one. 128 is chosen over a tighter cap because it loses no
+# more measured data while retaining any unsampled 50-128-fragment ligand, and
+# bounds ligand_v2v at ~16,384 edges -- below the 34,954-edge batch recorded as
+# survivable in docs/TRAINING_NOTES.md, and 4.5x below the 73,766 that OOMs.
+#
+# Rejected samples take the existing force_retry path, exactly like the
+# MAX_TORSIONAL_BONDS rejection. Set to -1 to disable.
+MAX_LIGAND_VIRTUAL_NODES: int = 128

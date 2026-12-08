@@ -208,17 +208,33 @@ event 217,884 edges. `max_sigT` is pinned at ~1.000 throughout.
 
 MECHANISM: ligand_v2v is near-complete over ligand VIRTUAL nodes (one per
 fragment), so it grows as O(F^2) and nothing downstream bounds it. Measured on
-150 random training complexes: p50=5, p90=10, p99=12, **max=13** virtual nodes.
-The failing batches carry **272-384** -- 21-30x the observed maximum -- which
-squares into ~74k edges where a normal complex gives 25-170.
+700 random training complexes with the torsional filter ACTIVE (the distribution
+training actually sees): p50=5, p95=10, p99=13, p99.9=54, **max=143**. The
+failing batches carry **272-384**, which squares into 74k-148k edges where a
+normal complex gives 25-170.
+
+METHOD NOTE -- a first pass at this scan used `skip_bounds_check=True` to
+disable the new cap and reported max=76 over 600 complexes. That number is
+WRONG: the flag gates BOTH the new cap and MAX_TORSIONAL_BONDS, so the sample
+included large peptides training never sees. Disable only the cap
+(`sigmadock.data.MAX_LIGAND_VIRTUAL_NODES = -1`) and leave skip_bounds_check
+False.
 
 `MAX_TORSIONAL_BONDS` does not catch these: it bounds rotatable bonds on the
 INPUT MOLECULE, not the fragment count the fragmenter actually emits.
 
-FIX (3068057): `MAX_LIGAND_VIRTUAL_NODES = 48` in oracle.py, enforced in
-`SigmaDataset.__getitem__` beside the torsional check, so rejects take the same
-`force_retry` path. ~3.7x the observed max, ~6x below the pathological range.
-Verified: 60 consecutive samples all accepted, max 13.
+FIX (3068057, cap revised): `MAX_LIGAND_VIRTUAL_NODES = 128` in oracle.py,
+enforced in `SigmaDataset.__getitem__` beside the torsional check, so rejects
+take the same `force_retry` path.
+
+CALIBRATION: there is a clean gap between the legitimate tail (p99=13, one
+outlier at 143) and the pathological cluster (272+). EVERY cap from 48 to 128
+rejects exactly the same 1/700 = 0.14%, so the choice is a margin decision, not
+a data one. 128 loses no more measured data than 48 while retaining any
+unsampled 50-128-fragment ligand, and bounds ligand_v2v at ~16,384 edges --
+below the 34,954-edge batch recorded as survivable above, and 4.5x below the
+73,766 that OOMs. The first cap shipped was 48, chosen off a 150-complex sample
+whose max was 13; the 700-complex scan showed that sample understated the tail.
 
 ### Correcting the 2026-12-07 elimination argument
 
