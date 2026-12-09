@@ -11,7 +11,7 @@ from torch_geometric.data import Batch, Data
 from torch_geometric.utils import scatter
 
 from sigmadock.chem.processing import get_lig_idxs, get_local_interactions_batched
-from sigmadock.diff import so3_utils
+from sigmadock.diff import se3_flow, so3_utils
 from sigmadock.diff.se3_diffuser import SE3Diffuser
 from sigmadock.diff.so3_diffuser import d_log_f_d_omega
 from sigmadock.oracle import HPARAMS
@@ -140,6 +140,7 @@ class SigmaDockDenoiser(nn.Module):
         cutoff_complex_virtual: float = -1,
         # Misc
         verbose: bool = False,
+        generative_process: Literal["diffusion", "flow_matching"] = "diffusion",
         # **kwargs are ignored but can be used for future extensions
         **kwargs: Any,
     ) -> None:
@@ -162,11 +163,15 @@ class SigmaDockDenoiser(nn.Module):
             rot_score_scaling (Literal["rms", "true"]): How to scale the rotation score.
             reverse_rotations (bool): Deprecated flag for reverse rotations.
             verbose (bool): Flag to enable verbose output.
+            generative_process: Train with diffusion scores or flow-matching velocities.
         kwargs: Additional keyword arguments for future extensions.
         """
         super().__init__()
         # TODO better sampling. Uniform makes noises (sigmas) that are too redundant (always 1 almost...)
         # Note: any R_0_i gives the exact same score-matching loss in Rt!
+        if generative_process not in {"diffusion", "flow_matching"}:
+            raise ValueError(f"Unknown generative process: {generative_process}")
+        self.generative_process = generative_process
         self.model = model
         self.include_interactions = include_interactions
         # Denoiser
@@ -1108,6 +1113,32 @@ class SigmaDockDenoiser(nn.Module):
             reverse_rotations=self.reverse_rotations,  # whether to reverse rotations (for depreceated compatibility)
         )  # [B, 3], [B, 3, 3]
 
+    def _predict_at_pose(
+        self,
+        batch: Batch,
+        t: torch.Tensor,
+        translation: torch.Tensor,
+        rotation: torch.Tensor,
+        template_rotation: torch.Tensor,
+        **model_kwargs: Any,
+    ) -> dict[str, torch.Tensor]:
+        """Read out world-frame rigid-body updates from the current fragment geometry."""
+        pseudoforces, force_indices = self._compute_forces(batch, t, **model_kwargs)
+        force, torque, mass, inertia = self._compute_fragment_dynamics(
+            batch=batch,
+            R_t=rotation,
+            T_t=translation,
+            R0=template_rotation,
+            lig_forces=pseudoforces,
+            forces_idxs=force_indices,
+        )
+        return {
+            **self._predict_fragment_updates(force, torque, mass, inertia),
+            "pseudoforces": pseudoforces,
+            "force_per_fragment": force,
+            "torque_per_fragment": torque,
+        }
+
     def _compute_scores(
         self,
         sampled: dict[str, torch.Tensor],
@@ -1242,16 +1273,22 @@ class SigmaDockDenoiser(nn.Module):
         # Move batch to the same device as the model
         batch = self._prepare_batch(batch)
 
-        # Sample time and get sigmas
-        t, sigmas = self._sample_time_and_sigma(batch)  # [B], [B], {T: [B], R: [B]}
-
-        # Normalize coordinates and compute initial fragment COM & rotations
         pos_0, T0, R0, num_fragments = self._get_initial_states(batch)  # [N,3], [BxF,3], [BxF,3,3]
-        # Broadcast time to all fragments
-        t_batch = t.repeat_interleave(num_fragments)  # [BxF]
-
-        # Noise the current denoised states and get the scores. Broadcast time to all fragments.
-        sampled_diffusion = self._sample_diffusion(T0=T0, R0=R0, t_batch=t_batch)
+        flow_matching = self.generative_process == "flow_matching"
+        if flow_matching:
+            t = torch.rand(num_fragments.shape, device=T0.device, dtype=T0.dtype)
+            t_batch = t.repeat_interleave(num_fragments)
+            # Match the diffusion baseline's prior to isolate the effect of the path and objective.
+            source_translation, source_rotation = self.diffuser.sample_ref(T0.shape[0], T0.device)
+            T_t, R_t, target_linear_velocity, target_angular_velocity = se3_flow.interpolate(
+                source_translation.to(T0), source_rotation.to(R0), T0, R0, t_batch
+            )
+            sigmas = None
+        else:
+            t, sigmas = self._sample_time_and_sigma(batch)
+            t_batch = t.repeat_interleave(num_fragments)
+            sampled_diffusion = self._sample_diffusion(T0=T0, R0=R0, t_batch=t_batch)
+            T_t, R_t = sampled_diffusion["T_t"], sampled_diffusion["R_t"]
 
         # Apply transformations to get new positions at time t
         pos_t = self._apply_transformations(
@@ -1259,8 +1296,8 @@ class SigmaDockDenoiser(nn.Module):
             batch=batch,
             T0=T0,
             R0=R0,
-            R_t=sampled_diffusion["R_t"],
-            T_t=sampled_diffusion["T_t"],
+            R_t=R_t,
+            T_t=T_t,
         )  # [N,3]
 
         # Update batch with new positions (also normalized pos_0) and optional interactions
@@ -1269,28 +1306,17 @@ class SigmaDockDenoiser(nn.Module):
         # Graph is final here; snapshot it for the OOM tracer (sync-free).
         _oom_capture(batch, t, sigmas)
 
-        # Compute the forces and indices for the ligands
-        lig_pseudoforces, forces_idxs = self._compute_forces(
-            batch=batch, t=t, **model_kwargs
-        )  # [B x F x A, 3], [B x F x A]
+        fragment_updates = self._predict_at_pose(batch, t, T_t, R_t, R0, **model_kwargs)
+        if flow_matching:
+            return {
+                "t": t,
+                "num_fragments": num_fragments,
+                "pred_linear_velocity": fragment_updates["total_force"],
+                "pred_angular_velocity": fragment_updates["delta_W"],
+                "target_linear_velocity": target_linear_velocity,
+                "target_angular_velocity": target_angular_velocity,
+            }
 
-        # Linear mechanics: mass, inertia, force & torque
-        force_per_fragment, torque_per_fragment, frag_mass, frag_inertia_t = self._compute_fragment_dynamics(
-            batch=batch,
-            R_t=sampled_diffusion["R_t"],  # [B x F, 3, 3]
-            T_t=sampled_diffusion["T_t"],  # [B x F, 3]
-            R0=R0,  # [B x F, 3, 3]
-            lig_forces=lig_pseudoforces,
-            forces_idxs=forces_idxs,
-        )  # [B x F, 3], [B x F, 3], [B,F], [B x F, 3, 3]
-
-        # Scale forces/torques and predict updates (Newton-Maruyama)
-        fragment_updates = self._predict_fragment_updates(
-            force_per_fragment=force_per_fragment,
-            torque_per_fragment=torque_per_fragment,
-            frag_mass=frag_mass,
-            frag_inertia_t=frag_inertia_t,
-        )  # [B x F, 3], [B x F, 3, 3]
         r3_scaling, so3_scaling = self._get_scalings(t_batch)  # [B x F], [B x F]
 
         # Compute translational and rotational scores
@@ -1310,9 +1336,9 @@ class SigmaDockDenoiser(nn.Module):
             "T_0_hat": scores["T0_hat"],  # [B x F, 3]
             "R_0_hat": scores["R0_hat"],  # [B x F, 3, 3]
             # Model Preds
-            "pseudoforces": lig_pseudoforces,  # [B x F x A, 3]
-            "force_per_fragment": force_per_fragment,  # [B x F, 3]
-            "torque_per_fragment": torque_per_fragment,  # [B x F, 3]
+            "pseudoforces": fragment_updates["pseudoforces"],  # [B x F x A, 3]
+            "force_per_fragment": fragment_updates["force_per_fragment"],  # [B x F, 3]
+            "torque_per_fragment": fragment_updates["torque_per_fragment"],  # [B x F, 3]
             # Scores
             "pred_T_score": scores["pred_T_score"],  # [B x F, 3]
             "pred_R_score": scores["pred_R_score"],  # [B x F, 3, 3]
@@ -1325,17 +1351,19 @@ class SigmaDockDenoiser(nn.Module):
 
     def compute_losses(self, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """
-        Compute the four core losses:
-          - Translation score MSE
-          - Rotation score MSE
-          - Fragment COM reconstruction loss
-          - Fragment rotation reconstruction loss
+        Compute per-fragment velocity losses or diffusion score and reconstruction losses.
 
         Args:
             out (dict[str, torch.Tensor]): The output dictionary from the forward pass.
         Returns:
             dict[str, torch.Tensor]: A dictionary containing the computed losses.
         """
+        if self.generative_process == "flow_matching":
+            return {
+                "T_velocity": (out["pred_linear_velocity"] - out["target_linear_velocity"]).square().sum(dim=-1),
+                "R_velocity": (out["pred_angular_velocity"] - out["target_angular_velocity"]).square().sum(dim=-1),
+            }
+
         t_batch = out["t_batch"]  # [B x F]
 
         #  ============ SCORE LOSS ============ #

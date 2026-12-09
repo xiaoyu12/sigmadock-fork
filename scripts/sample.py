@@ -21,7 +21,7 @@ from sigmadock.core.data import SampleCycleWrapper
 from sigmadock.data import SigmaDataset
 from sigmadock.datafronts import MetaFront
 from sigmadock.diff.denoiser import SigmaDockDenoiser
-from sigmadock.diff.sampling import sampler
+from sigmadock.diff.sampling import flow_sampler, sampler
 from sigmadock.oracle import HPARAMS
 from sigmadock.sampling_setup import (
     build_sampling_datafront,
@@ -520,19 +520,22 @@ def sample(global_cfg: DictConfig) -> None:
     print(f"Number of parameters: {sum(p.numel() for p in denoiser.parameters() if p.requires_grad)}")
 
     # Create sampler
-    sampler_fn: Callable = partial(
-        sampler,
-        denoiser=denoiser,
-        t_min=cfg.diffusion.t_min,
-        rho=cfg.diffusion.rho,
-        num_steps=cfg.diffusion.num_steps,
-        noise_scale=cfg.diffusion.noise_scale,
-        noise_decay=cfg.diffusion.noise_decay,
-        solver=cfg.diffusion.solver,
-        discretization=cfg.diffusion.discretization,
-        use_true_scores=cfg.diffusion.use_true_scores,
-        verbose=cfg.diffusion.verbose,
-    )
+    if denoiser.generative_process == "flow_matching":
+        sampler_fn: Callable = partial(flow_sampler, denoiser=denoiser, num_steps=cfg.flow_matching.num_steps)
+    else:
+        sampler_fn = partial(
+            sampler,
+            denoiser=denoiser,
+            t_min=cfg.diffusion.t_min,
+            rho=cfg.diffusion.rho,
+            num_steps=cfg.diffusion.num_steps,
+            noise_scale=cfg.diffusion.noise_scale,
+            noise_decay=cfg.diffusion.noise_decay,
+            solver=cfg.diffusion.solver,
+            discretization=cfg.diffusion.discretization,
+            use_true_scores=cfg.diffusion.use_true_scores,
+            verbose=cfg.diffusion.verbose,
+        )
 
     # Create Sampling Module
     sampling_module = SamplingModule(

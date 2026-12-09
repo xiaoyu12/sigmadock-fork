@@ -185,6 +185,24 @@ Checkpoints and logs are written under the experiment directory (default: `exp_d
 
 You can set different hyperparameters for the main training script. We recommend using the default in `/conf/training/slurm.yaml`
 
+## Training with flow matching
+
+Use `--generative_process flow_matching` to train the independent-fragment flow baseline. It uses the same fragment prior as diffusion and learns world-frame translation and rotation velocities. The existing `trans_score_weight` and `rot_score_weight` settings weight the corresponding velocity losses.
+
+```bash
+python scripts/train.py --config conf/training/local_1gpu_safe.yaml \
+  --data_dir /path/to/data --experiment sigmadock-flow --generative_process flow_matching
+```
+
+Sampling selects the method saved in the checkpoint. `flow_matching.num_steps` controls the number of Euler updates and network evaluations per pose.
+
+```bash
+python scripts/sample.py ckpt=/path/to/flow-checkpoint.ckpt \
+  data_dir=/path/to/data experiment=posebusters flow_matching.num_steps=24
+```
+
+Use `--generative_process flow_matching` again when resuming a flow training run.
+
 ## Using the released checkpoint
 
 A pretrained checkpoint is provided with the current GitHub release (see this repository's **Releases** page). After downloading it, you can run sampling as follows:

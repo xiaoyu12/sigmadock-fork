@@ -85,6 +85,8 @@ class TrainingConfig:
     Configuration class for traininig SigmaDock.
     """
 
+    generative_process: Literal["diffusion", "flow_matching"] = "diffusion"
+
     # Architecture
     sphere_channels: int = 128  # Featurised Input Dimension data.x
     edge_channels: int = 32  # Featurised Edge Dimension data.edge_attr
@@ -498,6 +500,12 @@ def parse_args() -> Namespace:
         type=float,
         default=None,
         help="Energy tolerance for alignment during fragmentation.",
+    )
+    parser.add_argument(
+        "--generative_process",
+        choices=["diffusion", "flow_matching"],
+        default=None,
+        help="Use diffusion scores or flow-matching velocities for training.",
     )
     # Rotation
     parser.add_argument(

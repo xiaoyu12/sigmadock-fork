@@ -68,6 +68,9 @@ diffusion:
   use_true_scores: false  # whether to use true scores (if available) instead of learned scores (for evaluation only)
   verbose: false  # whether to print verbose output during sampling
 
+flow_matching:
+  num_steps: 24  # Uniform Euler steps and network evaluations per candidate.
+
 data:
   batch_size: 32
   num_workers: 4

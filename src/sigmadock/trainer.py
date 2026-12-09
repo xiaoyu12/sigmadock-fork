@@ -120,6 +120,8 @@ class SigmaLightningModule(pl.LightningModule):
         # Data scalings
         self.trans_data_weight = trans_data_weight
         self.rot_data_weight = rot_data_weight
+        if denoiser.generative_process == "flow_matching" and (trans_data_weight or rot_data_weight):
+            raise ValueError("Flow matching uses velocity losses. Set trans_data_weight and rot_data_weight to zero.")
         # Hparams
         # TODO ensure model is persistent. Currently old checkpoint will not load under new __class__
         self.save_hyperparameters(ignore=["denoiser"])
@@ -249,7 +251,7 @@ class SigmaLightningModule(pl.LightningModule):
     def _shared_step(
         self, batch: Batch, batch_idx: int, stage: Literal["train", "val", "test"], **kwargs: dict[str, Any]
     ) -> dict[str, torch.Tensor]:
-        score_terms, losses = self(batch, **kwargs)
+        outputs, losses = self(batch, **kwargs)
         for key, loss in losses.items():
             isnan = torch.isnan(loss)
             isinf = torch.isinf(loss)
@@ -258,31 +260,20 @@ class SigmaLightningModule(pl.LightningModule):
                 loss[isnan] = 0
                 loss[isinf] = 0
 
-        # Reduce losses into total loss according to weightings.
-        total_loss = (
-            self.trans_score_weight * losses["T_score"]
-            + self.rot_score_weight * losses["R_score"]
-            + self.trans_data_weight * losses["T0"]
-            + self.rot_data_weight * losses["R0"]
-        )
-
-        # --- unpacking ---
-        force_per_atom = score_terms["pseudoforces"]  # [B*F*A, 3]
-        force_per_fragment = score_terms["force_per_fragment"]  # [B x F, 3]
-        torque_per_fragment = score_terms["torque_per_fragment"]  # [B x F, 3]
-
-        p_trans_score = score_terms["pred_T_score"]  # [B, F, 3]
-        p_rot_score = score_terms["pred_R_score"]  # [B, F, 3, 3]
-        t_trans_score = score_terms["true_T_score"]  # [B, F, 3]
-        t_rot_score = score_terms["true_R_score"]  # [B, F, 3, 3]
+        if self.model.generative_process == "flow_matching":
+            total_loss = self.trans_score_weight * losses["T_velocity"] + self.rot_score_weight * losses["R_velocity"]
+        else:
+            total_loss = (
+                self.trans_score_weight * losses["T_score"]
+                + self.rot_score_weight * losses["R_score"]
+                + self.trans_data_weight * losses["T0"]
+                + self.rot_data_weight * losses["R0"]
+            )
 
         # Only sync scalars if test or val.
         log_dict: dict[str, float | torch.Tensor] = {
             f"loss_{stage}/total": total_loss.mean(),
-            f"loss_{stage}/T_score": losses["T_score"].mean(),
-            f"loss_{stage}/R_score": losses["R_score"].mean(),
-            f"loss_{stage}/T0": losses["T0"].mean(),
-            f"loss_{stage}/R0": losses["R0"].mean(),
+            **{f"loss_{stage}/{name}": loss.mean() for name, loss in losses.items()},
         }
 
         # compute batch size (number of graphs)
@@ -310,7 +301,7 @@ class SigmaLightningModule(pl.LightningModule):
             and self.log_intermediates
         ):
             # Convert tensors to scalars before collection
-            intermediates = {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in score_terms.items()}
+            intermediates = {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in outputs.items()}
             getattr(self, f"{stage}_step_outputs").append(intermediates)
 
         return log_dict
@@ -367,6 +358,16 @@ class SigmaLightningModule(pl.LightningModule):
             print(f"[WARN] Non-finite validation loss at idx={batch_idx}: {total_loss}, skipping.")
             return None
         return total_loss
+
+    def on_load_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        saved_config = checkpoint.get("hyper_parameters", {})
+        denoiser_config = saved_config.get("denoiser_config") or saved_config
+        saved_process = denoiser_config.get("generative_process", "diffusion")
+        if saved_process != self.model.generative_process:
+            raise ValueError(
+                f"Checkpoint uses {saved_process}, but the model uses {self.model.generative_process}. "
+                f"Set --generative_process {saved_process} when resuming training."
+            )
 
     def on_fit_start(self) -> None:
         device = next(self.model.parameters()).device

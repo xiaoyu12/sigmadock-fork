@@ -9,13 +9,14 @@ from pytorch_lightning import seed_everything
 from torch_geometric.data import Batch
 from tqdm import tqdm
 
-from sigmadock.diff.se3_diffuser import SE3Diffuser
+from sigmadock.diff import se3_flow
+from sigmadock.diff.denoiser import SigmaDockDenoiser
 from sigmadock.oracle import HPARAMS
 
 
 # NOTE this function evaluates given true pose exists (ReDocking Scenario) -> Not generic (yet)
 def sample_notebook(
-    denoiser: SE3Diffuser,
+    denoiser: SigmaDockDenoiser,
     batch: Batch,
     t_min: float = 1e-3,
     rho: float = 3.0,
@@ -50,6 +51,8 @@ def sample_notebook(
         AssertionError: If noise_scale is not in the range [0, 1].
     """
 
+    if denoiser.generative_process != "diffusion":
+        raise ValueError("Use flow_sampler for a flow-matching checkpoint.")
     assert noise_scale >= 0, "Noise scale must be non-negative."
     assert noise_scale <= 1, "Noise scale must be less than or equal to 1."
     if isinstance(seed, int):
@@ -261,7 +264,7 @@ def sample_notebook(
 
 # Keeping for versioning JIC.
 def sampler(
-    denoiser: SE3Diffuser,
+    denoiser: SigmaDockDenoiser,
     batch: Batch,
     t_min: float = 1e-3,
     rho: float = 3.0,
@@ -295,6 +298,8 @@ def sampler(
         AssertionError: If noise_scale is not in the range [0, 1].
     """
 
+    if denoiser.generative_process != "diffusion":
+        raise ValueError("Use flow_sampler for a flow-matching checkpoint.")
     assert noise_scale >= 0, "Noise scale must be non-negative."
     assert noise_scale <= 1, "Noise scale must be less than or equal to 1."
 
@@ -485,3 +490,42 @@ def sampler(
     dev = (ref_lig_pos[is_lig] - pred_lig_pos[is_lig]).norm(dim=-1)
     # print(f"Average Deviation {dev.mean()}")
     return batch, torch.stack(all_pos, dim = 0), all_losses
+
+
+@torch.no_grad()
+def flow_sampler(
+    denoiser: SigmaDockDenoiser,
+    batch: Batch,
+    num_steps: int = 24,
+) -> tuple[Batch, torch.Tensor, list[dict[str, torch.Tensor]]]:
+    """Generate a fragment trajectory with one world-frame Euler update per step."""
+    if denoiser.generative_process != "flow_matching":
+        raise ValueError("Flow sampling requires a flow-matching checkpoint.")
+    if num_steps < 1:
+        raise ValueError("Flow matching requires at least one sampling step.")
+
+    batch = denoiser._prepare_batch(batch)
+    template, template_translation, template_rotation, _ = denoiser._get_initial_states(batch)
+    translation, rotation = denoiser.diffuser.sample_ref(template_translation.shape[0], template.device)
+    translation, rotation = translation.to(template_translation), rotation.to(template_rotation)
+    ligand_mask = batch.frag_idx_map >= 0
+    dt = 1 / num_steps
+    trajectory = []
+
+    for step in range(num_steps + 1):
+        positions = denoiser._apply_transformations(
+            template, batch, template_translation, template_rotation, rotation, translation
+        )
+        batch = denoiser._update_batch(batch, template, positions)
+        trajectory.append(positions[ligand_mask])
+        if step == num_steps:
+            break
+
+        time = template_translation.new_full((batch.num_graphs,), step * dt)
+        # Equiformer prunes edges in place, so evaluate against a copy of the graph.
+        updates = denoiser._predict_at_pose(deepcopy(batch), time, translation, rotation, template_rotation)
+        translation, rotation = se3_flow.advance(
+            translation, rotation, updates["total_force"], updates["delta_W"], dt
+        )
+
+    return batch, torch.stack(trajectory), []
