@@ -29,8 +29,15 @@
 # knee. More GPUs per node would not help (same cores feed them), and multi-node
 # is not available: train.py reads --num_nodes but never defines it or passes it
 # to the Trainer, so the world is always one node.
-# At 1.82 batches/s, max_steps 336,691 x 5 accum is ~10.7 days of pure stepping,
-# hence the 14-day limit below (the partition allows 30).
+# Confirmed in production (job 162357, 2026-12-09): 4 consecutive 100-step
+# intervals took 256/228/228/252s, i.e. 2.41s per optimizer step (2.07
+# micro-batches/s), measured from periodic.ckpt rewrites so validation and
+# checkpoint I/O are included, not excluded. The full 336,691 steps is then
+# ~9.4 days -- hence the 14-day limit below, which leaves ~4.6 days of slack
+# for restarts (the partition allows 30).
+# One epoch is 19,158/8/5 = 479 optimizer steps, so max_steps 336,691 is 703
+# epochs: comfortably under MAX_EPOCHS=800, which is what makes max_steps the
+# binding stop. Raising the dataset size or batch_size changes that arithmetic.
 #
 # Resilience: a CUDA OOM kills one rank at random steps (docs/TRAINING_NOTES.md).
 # srun --kill-on-bad-exit then tears down the other ranks instead of letting them

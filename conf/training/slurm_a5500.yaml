@@ -55,24 +55,28 @@ accelerator: auto
 # `if not node_mask.any(): continue`. Any entity type absent from a batch has
 # its encoder skipped entirely, so those parameters receive no gradient.
 #
-# WHICH type goes absent is NOT established. Candidates, all of which exist
-# only for ligands split into >=2 (or >=3) fragments: ligand_anchor(1),
-# ligand_dummy(2), ligand_torsional_bond(3), fragment_triangulation(4),
-# ligand_anchor_dummy(5); plus inter_complex, whose edges can vanish entirely
-# when a high sigma scatters the ligand out of the pocket cutoff.
+# WHICH type goes absent is now SETTLED, from the production run (job 162357,
+# 2026-12-09), and it needed no special debug flag: trainer.py:245 already
+# prints the names from on_after_backward on rank 0. Exactly two encoders go
+# unused, always together, 48 parameters each:
 #
-# Measured, so the arithmetic is honest: in a random sample of 400 train
-# ligands, 3.25% [95% CI 1.5-5.0%] have ZERO torsional bonds (single rigid
-# fragment). An all-rigid batch of 4 is then p^4 ~ 1 in 900k batches, but the
-# abort was seen once in ~73k rank-0 batches -- about 12x too rare. So the
-# all-rigid route is probably NOT the (only) one. Ligands with <=1 torsional
-# bond are 8% of the sample, giving 1 in ~24k batches for any type needing
-# >=3 fragments, which is the right order of magnitude.
+#     model.node_encoders.ligand_anchor.*
+#     model.node_encoders.ligand_dummy.*
 #
-# To settle it, run once with TORCH_DISTRIBUTED_DEBUG=DETAIL: DDP then names
-# the unused parameters. Not enabled by default -- it costs throughput.
+# None of the other candidates (ligand_torsional_bond, fragment_triangulation,
+# ligand_anchor_dummy, inter_complex) appeared.
 #
-# Either way the fix is correct and complete: find_unused_parameters handles
+# The FREQUENCY estimated below was badly wrong, in the dangerous direction.
+# The earlier reasoning -- 400 sampled ligands, 3.25% with zero torsional bonds,
+# 8% with <=1, giving "1 in ~24k batches" -- predicted a rare event. Observed:
+# steps 255, 259, 561 and 580, i.e. 4 times in the first 600 optimizer steps
+# (3000 micro-batches), about 1 in 725. That is ~30x more frequent than
+# predicted, so the fragment-count model of the cause is not right.
+#
+# This makes the strategy below load-bearing, not precautionary: on plain `ddp`
+# this run would have aborted a rank within the first few minutes.
+#
+# The fix is correct and complete regardless: find_unused_parameters handles
 # ANY unused-parameter set, so it does not depend on this diagnosis. This is
 # inherent to a heterogeneous-graph model with per-entity encoders -- not a
 # model bug -- and SMALL per-device batches make it likelier (we run 4/device),
