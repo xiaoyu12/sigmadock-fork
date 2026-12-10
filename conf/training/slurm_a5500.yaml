@@ -1,17 +1,20 @@
 # SLURM config for the CSUSM HPC GPU partition: RTX A5500, 24 GB (23.6 GiB usable),
 # 8 per node but at most 7 schedulable (see slurm/train.sh). Used by slurm/train.sh.
 #
-# MEMORY ON THIS CARD IS UNMEASURED. The local configs were sized for a 48 GB
-# A6000: 4-5/device ran ~18.5 GiB steady but OOMed every ~1-2h at 46-47 GiB.
-# The cause was a few ligands that fragment into hundreds of virtual nodes
-# (ligand_v2v grows as O(F^2)); MAX_LIGAND_VIRTUAL_NODES=128 now rejects them
-# (commits 3068057, fe3cc1f, docs/TRAINING_NOTES.md). That fix was not yet
-# validated on a long run, and 24 GB leaves half the headroom, so:
+# MEMORY IS NOT THE CONSTRAINT HERE -- measured, not assumed (2026-12-09).
+# This config was first sized defensively because the A6000 runs OOMed at
+# 46-47 GiB, and 24 GB looked tight. On real PDBbind complexes at 2/device the
+# peak is 5.2 GB of 24 GB (21%), with zero OOMs in 800 steps across two 4-GPU
+# probes. The ligands that fragment into hundreds of virtual nodes -- the actual
+# cause of those OOMs -- are now rejected by MAX_LIGAND_VIRTUAL_NODES=128
+# (commits 3068057, fe3cc1f), which appears to have removed the failure mode.
+#
+# The bottleneck is CPU-side conformer generation: GPUs run at 31-39% util, and
+# throughput saturates in dataloader workers (see slurm/train.sh). Raising the
+# per-device batch therefore buys nothing -- it does not make samples arrive
+# faster -- so this stays at the gradient-equivalent effective batch of 40:
 #   4 GPUs -> 2/device  (default in slurm/train.sh)
-#   2 GPUs -> 4/device  (the A6000 per-device batch; least headroom)
-# Check slurm_logs/ for the restart rate before committing to a 7-day job.
-# slurm/train.sh restarts from the newest checkpoint on a crash, so each OOM
-# costs at most ckpt_every_n_steps of progress plus startup time.
+#   2 GPUs -> 4/device
 #
 # batch_size is GLOBAL (RunConfig divides it by world size). 8 global x 5 accum =
 # effective batch 40 for ANY GPU count that divides 8, i.e. gradient-equivalent to

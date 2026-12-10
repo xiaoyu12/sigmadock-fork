@@ -21,6 +21,17 @@
 # Layout: one Slurm task per GPU, launched by srun; Lightning's SLURMEnvironment
 # picks up rank/world size from Slurm. --ntasks-per-node MUST equal the GPU count.
 #
+# Sizing, measured on real PDBbind complexes (2026-12-09, 800 steps, zero OOMs):
+# peak GPU memory 5.2 GB of 24 GB at 2/device, and the GPUs sit at 31-39% util --
+# CPU-side RDKit conformer generation is the bottleneck, not memory or the GPU.
+# Throughput per node saturates with dataloader workers: 7/rank -> 1.10 batches/s,
+# 11 -> 1.75, 14 -> 1.82. 15 cores x 4 ranks = 60 of the node's 64 sits at that
+# knee. More GPUs per node would not help (same cores feed them), and multi-node
+# is not available: train.py reads --num_nodes but never defines it or passes it
+# to the Trainer, so the world is always one node.
+# At 1.82 batches/s, max_steps 336,691 x 5 accum is ~10.7 days of pure stepping,
+# hence the 14-day limit below (the partition allows 30).
+#
 # Resilience: a CUDA OOM kills one rank at random steps (docs/TRAINING_NOTES.md).
 # srun --kill-on-bad-exit then tears down the other ranks instead of letting them
 # deadlock in NCCL, and the loop below resumes from the newest checkpoint this job
@@ -32,9 +43,9 @@
 #SBATCH --nodes=1
 #SBATCH --gres=gpu:A5500:4
 #SBATCH --ntasks-per-node=4
-#SBATCH --cpus-per-task=12
+#SBATCH --cpus-per-task=15
 #SBATCH --mem=240G
-#SBATCH --time=7-00:00:00
+#SBATCH --time=14-00:00:00
 #SBATCH --output=slurm_logs/%x-%j.out
 #SBATCH --error=slurm_logs/%x-%j.err
 
