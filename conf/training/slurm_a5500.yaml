@@ -33,9 +33,17 @@ train_exps:
   - pdbbind-refined
 val_exps:
   - pdbbind-core
-test_exps:
-  - posebusters
-  - astex
+# EMPTY ON PURPOSE. get_experiment_config() validates that a dataset directory
+# exists as soon as it is named, and posebusters/astex are not downloaded here --
+# naming them aborts every rank at startup with "Dataset path does not exist",
+# before a single training step. Nothing is lost: scripts/train.py calls only
+# trainer.fit(), so test_exps is used solely to build the test dataloader, which
+# fit() never touches (test_datafront is an optional arg, see src/sigmadock/data.py).
+# Held-out evaluation is a separate pipeline -- slurm/sample.sh.
+# To restore, download the PoseBusters paper sets to
+# data/posebusters_paper/{posebusters_benchmark_set,astex_diverse_set}/ and put
+# back:  test_exps: [posebusters, astex]
+test_exps: []
 
 # --- Hardware (DDP) ---
 devices: auto
@@ -84,12 +92,14 @@ accum_grad_batches: 5   # 8 global x 5 accum = effective batch 40, as released
 max_epochs: 256
 batch_size: 8         # GLOBAL -- config.py divides by world_size, so this is
                       # 2/device on 4 GPUs, 4/device on 2.
-                      # Chosen for OOM frequency, not correctness: 10/device
-                      # OOMs in ~12min, 5 every 47-90min, 4 every ~109min.
-                      # Smaller batches do not lower the memory ceiling, only
-                      # the chance a high-sigma batch exceeds it (the failing
-                      # allocation is the same 1.56GiB at 10/device and at
-                      # 4/device -- see docs/TRAINING_NOTES.md).
+                      # This was originally chosen to space out OOMs on the
+                      # A6000 (10/device OOMed in ~12min, 4/device every ~109min,
+                      # docs/TRAINING_NOTES.md). That is no longer why it is 8:
+                      # see the measured note at the top -- peak here is 5.2 GB of
+                      # 24 GB and no OOM occurred. It stays at 8 because 8 x 5
+                      # accum reproduces the released effective batch of 40, and
+                      # because the run is CPU-bound, so a bigger batch buys
+                      # nothing.
 val_cycles: 2
 ckpt_every_n_steps: 100  # crash-recovery checkpoint (~9min at 5.2s/step), so an
                          # OOM restart rewinds minutes, not to the last validation
