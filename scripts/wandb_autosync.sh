@@ -25,8 +25,14 @@
 # Remove:
 #   crontab -l | grep -v wandb_autosync | crontab -
 #
-# UNTIL THEN: run this script by hand from a shell that can reach the host.
-# It is correct and idempotent; only the network path is missing.
+# UNTIL THEN THERE IS NO SHELL ON THIS CLUSTER THAT CAN SYNC. The login node is
+# blocked exactly like cron -- verified 2026-12-10 across four separate runs from
+# an interactive login shell, every one burning all 21 retries and ending in
+# "connection reset by peer". An earlier version of this comment said to run it
+# by hand from the login node; that was wrong, and the measurement above is why.
+# The script itself is correct and idempotent -- only the network path is
+# missing -- and it now preflights the host, so a blocked network costs about a
+# second instead of 21 minutes. See PREFLIGHT below.
 #
 # ---------------------------------------------------------------------------
 # THREE THINGS THAT ARE NOT OBVIOUS, ALL LEARNED THE HARD WAY (2026-12-10):
@@ -74,6 +80,60 @@ log() { echo "$(date -Is) $*" >> "${LOG}"; }
 if [[ -f "${PROJECT_DIR}/.env" ]]; then set -a; . "${PROJECT_DIR}/.env"; set +a; fi
 if [[ -z "${WANDB_API_KEY:-}" ]]; then
   log "ERROR: WANDB_API_KEY not set (expected in ${PROJECT_DIR}/.env) -- nothing synced"; exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# PREFLIGHT: one TLS handshake before committing to a long sync.
+#
+# Without this, a blocked host costs 21 minutes of nothing: wandb retries the
+# GraphQL endpoint 21 times at one per minute and only then reports "giving up
+# after 21 attempt(s)". Measured 2026-12-10: 09:24:58 -> 09:41:06, 21 identical
+# "connection reset by peer" errors. A single handshake proves the same thing
+# in well under a second, because the firewall resets the connection as soon as
+# it has read the hostname out of the TLS Client Hello.
+#
+# The CONTROL probe matters as much as the W&B one. "W&B is blocked" and "this
+# shell has no network at all" look identical from the W&B probe alone, and
+# mistaking the second for the first sent the original diagnosis down a long
+# wrong path. They need different fixes, so the script names which one it saw.
+#
+# A non-2xx HTTP reply counts as SUCCESS here: 403 or 404 still means the TLS
+# handshake completed, which is the only thing being tested. Set PREFLIGHT=0 to
+# skip (curl missing, or to force an attempt anyway).
+# ---------------------------------------------------------------------------
+PREFLIGHT="${PREFLIGHT:-1}"
+PREFLIGHT_TIMEOUT="${PREFLIGHT_TIMEOUT:-6}"
+WANDB_HOST="${WANDB_HOST:-$(sed -E 's#^https?://##; s#/.*##' <<< "${WANDB_BASE_URL:-https://api.forge.coreweave.com}")}"
+CONTROL_URL="${CONTROL_URL:-https://pypi.org/}"
+
+curl_rc_meaning() {
+  case "$1" in
+    6)  echo "DNS: could not resolve host" ;;
+    7)  echo "TCP: could not connect" ;;
+    28) echo "timed out after ${PREFLIGHT_TIMEOUT}s" ;;
+    35) echo "TLS handshake refused/reset -- the SNI-block signature" ;;
+    *)  echo "curl error ${1}" ;;
+  esac
+}
+
+if [[ "${PREFLIGHT}" == "1" ]] && command -v curl >/dev/null 2>&1; then
+  wb_err=$(curl -sS --max-time "${PREFLIGHT_TIMEOUT}" -o /dev/null "https://${WANDB_HOST}/" 2>&1); wb_rc=$?
+  if (( wb_rc != 0 )); then
+    ct_err=$(curl -sS --max-time "${PREFLIGHT_TIMEOUT}" -o /dev/null "${CONTROL_URL}" 2>&1); ct_rc=$?
+    log "PREFLIGHT FAIL: ${WANDB_HOST} rc=${wb_rc} ($(curl_rc_meaning "${wb_rc}")) -- ${wb_err}"
+    if (( ct_rc == 0 )); then
+      log "  control ${CONTROL_URL} rc=0 (reachable) -> egress to W&B specifically is blocked."
+      log "  Ask the cluster admin to allow outbound 443 to ${WANDB_HOST}"
+      log "  (also api-shared.wandb.ai, 34.8.250.101). Nothing else will help."
+    else
+      log "  control ${CONTROL_URL} rc=${ct_rc} ($(curl_rc_meaning "${ct_rc}")) -> this shell has NO network."
+      log "  This is NOT the W&B firewall block: check proxy/DNS/routing for this shell first."
+    fi
+    log "  Run data on disk is untouched; a later sync still sends every record."
+    log "done: 0 ok, 0 skipped, 0 failed (preflight, no sync attempted)"
+    exit 2
+  fi
+  log "PREFLIGHT OK: ${WANDB_HOST} reachable"
 fi
 
 # cron has no conda and a bare PATH.
