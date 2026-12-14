@@ -35,6 +35,19 @@ relieve. After any restart, confirm:
     grep "Starting with" logs/train_2gpu.log | tail -1   # want "2 processes"
     nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l   # want 2
 
+Watching a long run to completion (survives the session that starts it):
+
+```bash
+setsid nohup bash scripts/watch_to_max_steps.sh >/dev/null 2>&1 < /dev/null &
+tail -f logs/watch_to_max_steps.log     # hourly step/ETA, ALERT lines, FINAL block
+```
+
+It exits on its own at a terminal outcome and writes one of:
+`FINAL REACHED` (hit max_steps), `FINAL DONE` (wrapper logged "finished cleanly"),
+`FINAL FAILED` (crash-loop guard gave up), `FINAL STOPPED` (wrapper vanished with
+no clean-finish marker). On rc=0 the wrapper exits rather than relaunching, so a
+run that reaches max_steps stops cleanly and does NOT crash-loop.
+
 Self-healing: on crash it relaunches from the newest of `last.ckpt` / `periodic.ckpt`
 under `experiments/sigmadock/<seed>-<timestamp>/checkpoints/`. Progress lives in those
 checkpoints, NOT in this file. Restart history: `logs/restarts.log`.
