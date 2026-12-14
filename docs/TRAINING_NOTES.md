@@ -269,12 +269,73 @@ grace: every attempt burned 1203s for zero progress, 03:35 -> 10:43. Fixed
 separately -- the watchdog now also arms on an OOM newer than the attempt start,
 and measures the deadline from the OOM itself.
 
-### Still open
+### bf16-mixed: TRIED 2026-12-14, it DOES NOT RUN (see its own section below)
 
-`precision: bf16-mixed` remains untried and is now a pure headroom lever rather
-than a fix. The 116,712 x 14 x 256 x 4 = 1.558 GiB arithmetic still holds, so it
-would still roughly halve activation memory -- validate against fp32 on a short
-run before trusting it (see the numerics caveat above).
+## bf16-mixed does NOT run on this codebase (measured 2026-12-14)
+
+Earlier notes called `precision: bf16-mixed` an untried lever that would "roughly
+halve activation memory WITHOUT touching the graph". **That framing was wrong
+twice over**: it does not run at all without code changes, and the first thing it
+breaks is the diffusion math, not the score network where the numerics risk was
+predicted.
+
+Method: both arms resumed from a COPY of the production checkpoint (step 230300,
+epoch 479) in an isolated `experiments/bf16_probe/<arm>/`, 40 optimiser steps,
+batch 4, 1 GPU, identical seed and code, differing only in `--precision`.
+Peak memory sampled per-PID so the concurrent production run could not pollute
+it. Production was untouched throughout (restarts/HUNG/traces unchanged).
+
+| arm | result |
+|---|---|
+| `32-true` (control) | rc=0, `loss_train/total` 1.56821, **peak 7,250 MiB** |
+| `bf16-mixed` | **fails to run** -- two distinct dtype blockers |
+
+**Blocker 1 (fixed, then reverted) -- the SE(3)/IGSO(3) forward noising.**
+`so3_diffuser.py:95 d_log_f_d_omega`, reached via `denoiser._sample_diffusion`
+-> `se3_diffuser.forward_marginal` -> `so3_diffuser.score`:
+
+    RuntimeError: expected scalar type Float but found BFloat16
+
+It indexes precomputed fp32 IGSO(3) tables and does masked assignment, so it
+breaks the moment autocast hands it bf16. Fixed by excluding that path from
+autocast (these are small per-fragment tensors; fp32 there costs nothing, and the
+activation memory bf16 targets lives in the score network, which stays autocast):
+
+```python
+# in SigmaDockDenoiser._sample_diffusion, replacing the plain call
+if T0.is_cuda:
+    with torch.autocast("cuda", enabled=False):
+        sampled = self.diffuser.forward_marginal(T0.float(), R0.float(), t_batch.float())
+else:
+    sampled = self.diffuser.forward_marginal(T0, R0, t_batch)
+```
+
+Verified to clear blocker 1. REVERTED afterwards -- see "why we stopped".
+
+**Blocker 2 (not fixed) -- the score network's autocast boundaries.**
+`net/model.py:498 compute_node_embedding`, with the error REVERSED:
+
+    RuntimeError: expected scalar type BFloat16 but found Float
+
+`node_features_l0` is allocated `dtype=data.x.dtype` (bf16 under autocast), but
+autocast deliberately keeps some ops (layer norm, softmax) in fp32, so certain
+per-entity encoders return fp32 into a bf16 buffer. Scope of the remaining work:
+2 preallocations and 7 masked assignments in `model.py`, plus whatever the
+SO(3)/Wigner-D paths surface next. Each is a one-line cast, but blocker 1
+revealed blocker 2 and the same is likely again -- this is a mixed-precision
+PORT of the score network, not a config flag.
+
+**Why we stopped, and why the code was reverted.** bf16 was proposed as OOM
+mitigation when the run crashed every ~20 min. That motivation is gone: the
+O(F^2) fragment cap fixed the OOM, the run has been stable for 6+ days, and the
+fp32 control peaks at **7,250 MiB of 49,140 available**. There is no memory
+pressure left to relieve, so porting numerically sensitive code in a paper
+reproduction buys headroom nobody needs. The blocker-1 patch above is recorded
+here rather than carried in the tree, where no code path would exercise it.
+
+If anyone resumes this: apply the patch above, then fix blocker 2 by casting at
+the assignment (`node_features_l0[node_mask] = node_features.to(node_features_l0.dtype)`)
+and expect at least one more site downstream.
 
 ## Hypotheses that were tested and REFUTED
 
