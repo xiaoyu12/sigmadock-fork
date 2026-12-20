@@ -12,7 +12,10 @@ experiment: null
 # Named benchmark: conf/experiments/<name>.yaml. Default null = custom inference (see inference:).
 experiments:
   name: null
-  sdf_regex: ".*ligand.sdf$"
+  # null = use the regexes in conf/experiments/<name>.yaml, which differ per
+  # benchmark. Set these only to deliberately override a named experiment.
+  sdf_regex: null
+  pdb_regex: null
   # ref_sdf_regex: "reference\\.sdf"
 
 # When experiments.name is null: inference_datafront CSV or explicit paths (no folder scan).

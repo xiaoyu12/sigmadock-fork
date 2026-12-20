@@ -73,7 +73,11 @@ SAMPLING_ARGS=(
   hydra.run.dir="${OUTPUT_DIR}/hydra_out"
 )
 if [[ -n "${EXPERIMENT}" ]]; then
-  SAMPLING_ARGS+=(experiment="${EXPERIMENT}" experiments.sdf_regex=".*ligands.sdf$")
+  # Do NOT pin a regex here: conf/experiments/<name>.yaml carries the right one
+  # for each benchmark. Pinning ".*ligands.sdf$" (posebusters' naming) silently
+  # matched 0 of 285 pdbbind-core files. Override per-run with SDF_REGEX=... .
+  SAMPLING_ARGS+=(experiment="${EXPERIMENT}")
+  [[ -n "${SDF_REGEX:-}" ]] && SAMPLING_ARGS+=(experiments.sdf_regex="${SDF_REGEX}")
 fi
 
 python scripts/sample.py "${SAMPLING_ARGS[@]}" "$@"

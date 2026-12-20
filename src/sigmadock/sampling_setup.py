@@ -128,9 +128,16 @@ def build_sampling_datafront(cfg: DictConfig, data_dir: Path) -> MetaFront | Exp
 
     if experiment_name_is_set(cfg.experiments.get("name")):
         ec = get_experiment_config(str(cfg.experiments.name), data_dir)
-        if "sdf_regex" in cfg.experiments:
+        # conf/experiments/<name>.yaml is AUTHORITATIVE for these regexes: each
+        # benchmark names its files differently (pdbbind is "<id>_ligand.sdf",
+        # posebusters is "<id>_ligands.sdf"). Only override when the caller
+        # actually supplied one. Testing `"sdf_regex" in cfg.experiments` instead
+        # silently clobbered the file's value with the conf/sampling/base.yaml
+        # default on EVERY run, because that key always exists -- which matched 0
+        # of 285 files for pdbbind-core and produced an empty, error-free run.
+        if nonempty_cfg_str(OmegaConf.select(cfg.experiments, "sdf_regex", default=None)):
             ec.sdf_regex = str(cfg.experiments.sdf_regex)
-        if "pdb_regex" in cfg.experiments:
+        if nonempty_cfg_str(OmegaConf.select(cfg.experiments, "pdb_regex", default=None)):
             ec.pdb_regex = str(cfg.experiments.pdb_regex)
         if getattr(cfg.experiments, "ref_sdf_regex", None) is not None:
             ec.ref_sdf_regex = str(cfg.experiments.ref_sdf_regex)
