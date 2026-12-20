@@ -4,6 +4,51 @@ Working notes from the attempt to retrain SigmaDock on a single RTX A6000 (47.4 
 and compare against the released checkpoint. `logs/` is gitignored; move anything
 worth keeping into the repo proper.
 
+## RUN COMPLETE: 2026-12-19 17:02 (read this first)
+
+```
+=== finished cleanly after 0 restarts  2026-12-19T17:02:28-08:00 ===
+```
+
+| | |
+|---|---|
+| final | **step 383,500, epoch 799/800**, 15.1M params |
+| checkpoints | `experiments/sigmadock/0-12-05_22-18-51/checkpoints/` -- `periodic.ckpt` (383,500) and `last.ckpt` (378,377); both verified loadable |
+| final losses | train/total 1.698 · val/R_score 2.541 · val/T_score 0.157 |
+| stability | **11 days, 0 restarts, 0 OOMs, 0 watchdog kills** (wrapper up 12-08 12:55 -> 12-19 17:02) |
+
+**QUOTE 383,500 STEPS, NOT 336,691.** The run ended on `max_epochs: 800`, not on
+`max_steps`. The fix that makes `--max_steps` actually stop the Trainer
+(d2c2fa7) is authored 12-08 12:55:50; the live process was relaunched at
+12:55:40, ten seconds earlier, so it loaded the previous `train.py` where
+max_steps only shaped the LR schedule. It therefore ran ~47,000 steps past the
+intended budget at the LR floor (1e-5). Harmless, but the delivered model is not
+the one the step budget specified. A future run started from current `main` WILL
+stop at max_steps.
+
+**The O(F^2) fragment cap held.** 11 days and zero OOM traces (still 29, all from
+before the fix), against the ~20-minute crash cycle that preceded it. That is the
+sustained evidence the earlier sections said was needed.
+
+**But the cap still has ZERO rejections**, now across ~2.6M post-fix sample
+draws. So the ambiguity recorded earlier is NOT resolved: the 12-08 restart also
+broke the deterministic replay that kept redrawing one pathological sample, and
+that alone could explain the recovery. The honest reading is that >128-virtual-node
+ligands are rarer than the OOM traces made them look -- consistent with the
+original failure being one recycled sample amplified by `cache_cycles: 8`, rather
+than a recurring population. Anyone revisiting `MAX_LIGAND_VIRTUAL_NODES` should
+start from that, not from an assumption that the cap is doing daily work.
+
+**W&B is offline-only.** Run `g0oxe48j` never synced (firewall; see
+`scripts/wandb_autosync.sh`). Metrics live at
+`experiments/sigmadock/0-12-05_22-18-51/wandb_logs/`.
+
+**Not done: evaluation.** Nothing here measures docking accuracy. The number that
+would say whether the reproduction worked is a pose-prediction pass against the
+held-out PDBbind core set (285 complexes, correctly excluded from training -- see
+the dataset section). Until that runs, "the training completed" is all that is
+established.
+
 ## How to run / resume
 
 Two GPUs (1.88x faster per step; see the 2-GPU DDP section for the caveat):
