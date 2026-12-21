@@ -91,3 +91,12 @@ dmypy.json
 
 # Evaluation outputs (sampling results; large, regenerable)
 /eval_*/
+sampling_output*/
+
+# Preserved checkpoints (hundreds of MB to GB each).
+# checkpoints_preserved/ holds copies rescued from experiments/: the training
+# ModelCheckpoint uses save_top_k=3, so a resumed run deletes the older
+# checkpoint-step=*.ckpt files as it writes new ones, and periodic.ckpt /
+# last.ckpt are overwritten in place. Anything needed for a later comparison
+# must be copied out BEFORE resuming.
+checkpoints_preserved/
