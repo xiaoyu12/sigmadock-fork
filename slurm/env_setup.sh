@@ -62,8 +62,31 @@ if [[ "${INSTALL_GNINA}" == "true" ]]; then
   GNINA_URL="${GNINA_URL:-https://github.com/gnina/gnina/releases/download/v1.3.2/gnina.1.3.2}"
   wget -q "${GNINA_URL}" -O gnina.download && mv gnina.download gnina && chmod +x gnina
   mkdir -p "${CONDA_PREFIX}/bin"
-  cp gnina "${CONDA_PREFIX}/bin/gnina" && rm -f gnina
-  echo "Installed gnina to ${CONDA_PREFIX}/bin/"
+  cp gnina "${CONDA_PREFIX}/bin/gnina.bin" && rm -f gnina
+  chmod +x "${CONDA_PREFIX}/bin/gnina.bin"
+
+  # The release binary is NOT self-contained: it links libcudnn.so.9, libcublas
+  # and friends. This cluster has no system CUDA runtime, so a bare `gnina` dies
+  # with "error while loading shared libraries: libcudnn.so.9" -- and sample.sh
+  # then silently drops rescoring (postprocessing.scoring=null), which costs you
+  # roughly 10 points of top-1 PB-validity without ever failing a job.
+  # PyTorch's pip wheels already ship every one of those libraries, so point the
+  # loader at them rather than installing a second CUDA. Resolved at run time so
+  # a torch upgrade that moves the directories does not break it.
+  cat > "${CONDA_PREFIX}/bin/gnina" <<'WRAPPER'
+#!/bin/bash
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+prefix="$(dirname "${here}")"
+nv="$(echo "${prefix}"/lib/python3.*/site-packages/nvidia)"
+if [[ -d "${nv}" ]]; then
+  extra="$(find "${nv}" -maxdepth 2 -name lib -type d 2>/dev/null | tr '\n' ':')"
+  export LD_LIBRARY_PATH="${extra}${LD_LIBRARY_PATH:-}"
+fi
+exec "${here}/gnina.bin" "$@"
+WRAPPER
+  chmod +x "${CONDA_PREFIX}/bin/gnina"
+  echo "Installed gnina (+ CUDA-path wrapper) to ${CONDA_PREFIX}/bin/"
+  "${CONDA_PREFIX}/bin/gnina" --version || echo "WARNING: gnina still not runnable"
 fi
 
 echo "Done. Activate with: conda activate ${CONDA_ENV}"
