@@ -88,3 +88,6 @@ dmypy.json
 # SLURM job logs and sampling outputs
 /slurm_logs/
 /sampling_output/
+
+# Evaluation outputs (sampling results; large, regenerable)
+/eval_*/

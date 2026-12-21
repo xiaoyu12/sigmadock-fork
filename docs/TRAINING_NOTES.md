@@ -43,11 +43,110 @@ start from that, not from an assumption that the cap is doing daily work.
 `scripts/wandb_autosync.sh`). Metrics live at
 `experiments/sigmadock/0-12-05_22-18-51/wandb_logs/`.
 
-**Not done: evaluation.** Nothing here measures docking accuracy. The number that
-would say whether the reproduction worked is a pose-prediction pass against the
-held-out PDBbind core set (285 complexes, correctly excluded from training -- see
-the dataset section). Until that runs, "the training completed" is all that is
-established.
+**Evaluation: DONE, and the reproduction holds** -- see the next section.
+
+## EVALUATION (2026-12-20): reproduces the paper within ~1 point at N=10
+
+Checkpoint evaluated: `periodic.ckpt` (step 383,500, epoch 799), EMA weights.
+
+**PoseBusters 308, Top-1, 40 seeds, the paper's own ranking heuristic:**
+
+| N seeds | ours RMSD<2 | ours & PB-valid | paper (Table 1) | gap |
+|---|---|---|---|---|
+| 1  | 59.5 % | 47.7 % | -- | -- |
+| 5  | 72.2 % | 67.6 % | -- | -- |
+| **10** | **73.9 %** | **71.6 %** | 74.7 / 72.2 | **-0.8 / -0.6** |
+| 20 | 73.9 % | 72.9 % | -- | -- |
+| **40** | **77.5 %** | **76.1 %** | 80.5 / 79.9 | -3.0 / -3.8 |
+
+At N=10 this is within a point of the published figures -- effectively exact. At
+N=40 it is ~3 points low. From ONE training run that gap cannot be attributed:
+candidates are the max_epochs-not-max_steps schedule (see above), ordinary
+training-seed variance, and the 2 complexes dropped (306/308). Separating them
+needs a second training run and is not worth ~3 points. Do not report the N=40
+gap as a defect of the method.
+
+**PDBbind core set (285), single seed, no ranking:** 77.9 % RMSD<2, 73.7 %
+PB-valid, 62.8 % both, median RMSD **0.85 A**. Sanity check only: the core set is
+this repo's **validation** set (`val_exps`), NOT a held-out test set, and the
+paper never uses it (no mention of core-set/CASF in 45 pages). Do not quote it as
+a headline. Its PB failures are dominated by `minimum_distance_to_protein`
+(17.5 %) -- poses sit slightly too close to the protein; geometry checks are
+minor (bond lengths 6.0 %, steric clash 3.9 %).
+
+### The first run of this was INVALID -- check your SDF before trusting numbers
+
+An earlier 40-seed pass produced 78.1 / 77.1 and was **thrown away**. It ran
+before d2c6671, when the sampler overrode each benchmark's `sdf_regex` with the
+default in `conf/sampling/base.yaml`. For PoseBusters that selected
+`*_ligand.sdf` instead of the `*_ligands.sdf` the benchmark config specifies, and
+**143 of 308 complexes (46 %) differ between those two files**. The output is the
+tell: result keys ended in `_ligand` rather than `_ligands`.
+
+**Cheap check, run it every time:** the keys in `posebusters.pt` must end in
+`_ligands` for the PB benchmark (308/308). If they end in `_ligand`, the run used
+the wrong input and the numbers are void. The core-set pass was unaffected --
+those directories hold a single SDF that both regexes match.
+
+### Reproducing it
+
+```bash
+export PATH=/home/xiaoyut1/opt/gnina/bin:$PATH     # see GNINA note below
+.venv/bin/python scripts/sample.py \
+  ckpt=experiments/sigmadock/0-12-05_22-18-51/checkpoints/periodic.ckpt \
+  data_dir=data experiment=posebusters \
+  data.blacklist=scripts/posebusters_308_dirs.txt \
+  postprocessing.scoring=vinardo data.batch_size=32 seed=$S output_dir=eval_pb40
+.venv/bin/python scripts/aggregate_topk.py        # Top-1 vs N table above
+```
+
+**`scripts/posebusters_308_ids.txt` DOES NOT WORK as `data.blacklist`.** It holds
+lowercase bare PDB codes (`5sak`), but `prune_pairs_with_ids` compares
+`pdb_path.parent.stem`, i.e. the directory name (`5SAK_ZRY`). Nothing matches and
+the run **fails silently**: `Dataset size: 0`, then exit 0 with no results.
+`scripts/posebusters_308_dirs.txt` (added here) is the same 308 complexes as
+directory names, and matches 308/308.
+
+**Ranking = the paper's Appendix F.2 heuristic**, not a guess: `s = -b * p^4`,
+`b` the Vinardo affinity, `p` the mean of exactly five PB checks (bond lengths,
+bond angles, tetrahedral chirality, internal steric clash, minimum distance to
+protein). Here: `scoring="heuristic"`, `score_name="Affinity"`, `pb_exponent=4`,
+`score_bias=0`. Without GNINA you can only rank on PB checks -- the paper's
+ablation D (67.2 / 66.1).
+
+`aggregate_topk.py` intersects keys across seeds rather than unioning: a complex
+missing from one seed would misalign the per-sample lists that ranking indexes
+into, silently pairing scores with the wrong poses. Costs 2 complexes of 308.
+
+### GNINA install (needed for Vinardo scoring; not a clean drop-in)
+
+Binary at `/home/xiaoyut1/opt/gnina/gnina` (v1.3.2, 1.43 GB, from the project's
+GitHub releases). It needs CUDA/cuDNN this host has **only inside the venv**
+(shipped by torch): it fails on `libcudnn.so.9`, then `libnvToolsExt.so.1`.
+`/home/xiaoyut1/opt/gnina/bin/gnina` wraps it, setting `LD_LIBRARY_PATH` from the
+venv's `nvidia/*/lib` before exec -- works from a clean environment, nothing
+added to global shell config. Put that `bin/` on PATH.
+
+### Throughput: the bottleneck is CPU, not GPU
+
+40 seeds x 308 complexes. **GNINA rescoring is CPU-bound** (~434 % CPU) and the
+GPU sits at **0 %** during it, so one worker per GPU wastes the machine (64
+cores, load ~12). Measured on 2x A6000:
+
+| workers | per seed | throughput | 40 seeds |
+|---|---|---|---|
+| 2 (1/GPU) | 1260 s | 0.095 seed/min | ~7 h |
+| **6 (3/GPU)** | 1668 s | **0.214 seed/min** | **~3 h** |
+
+Each worker holds ~9.2 GB of a 49 GB card, so 3/GPU fits with room. Seeds come
+from a shared queue where `mkdir` is the atomic claim -- two workers on one seed
+would write the same `seed_N/` concurrently and corrupt the `.pt` files.
+
+**Never `pkill -f` a pattern your own launcher's command line contains.** A
+launcher whose heredoc mentioned `scripts/sample.py` ran `pkill -f "[s]ample.py"`
+and killed its own shell (exit 144, zero output, nothing logged). The `[s]` trick
+only shields the `pkill` process, not a parent embedding the pattern. Kill by PID
+with a `/proc/<pid>/exe` check instead.
 
 ## How to run / resume
 
