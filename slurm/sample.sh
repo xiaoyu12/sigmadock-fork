@@ -58,19 +58,24 @@ nvidia-smi --query-gpu=index,name,memory.total --format=csv,noheader
 
 # ------------------------------- Run sampling -------------------------------
 # num_seeds=1 + seed=array task id: each task is an independent, reproducible draw.
+# Values are wrapped in LITERAL quotes (\" inside the string) because Hydra's
+# override grammar splits on every '=', not just the first. Lightning's default
+# filename is checkpoint-step=173398-val_loss=0.0000.ckpt, so an unquoted
+# ckpt=<path> dies with "mismatched input '=' expecting <EOF>" -- after Slurm has
+# already allocated the GPU. Quoting makes the whole path a single token.
 SAMPLING_ARGS=(
-  ckpt="${CKPT_DIR}"
-  data_dir="${DATA_DIR}"
+  ckpt="\"${CKPT_DIR}\""
+  data_dir="\"${DATA_DIR}\""
   run_tag="sampling"
   graph.sample_conformer=true
   seed="${TASK_ID}"
-  output_dir="${OUTPUT_DIR}"
+  output_dir="\"${OUTPUT_DIR}\""
   hardware.devices=auto
   num_seeds=1
   graph.fragmentation_strategy=canonical
   data.num_workers="$(( ${SLURM_CPUS_PER_TASK:-4} - 1 ))"
   postprocessing.scoring="${SCORING}"
-  hydra.run.dir="${OUTPUT_DIR}/hydra_out"
+  hydra.run.dir="\"${OUTPUT_DIR}/hydra_out\""
 )
 if [[ -n "${EXPERIMENT}" ]]; then
   # Do NOT pin a regex here: conf/experiments/<name>.yaml carries the right one
